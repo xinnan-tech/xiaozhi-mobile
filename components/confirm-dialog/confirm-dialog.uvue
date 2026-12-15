@@ -1,0 +1,173 @@
+<template>
+	<view v-if="visible || keepMounted" class="cd-mask" :class="{ 'cd-mask-hidden': hidden }" @tap="handleCancel">
+		<view class="cd-card" :class="{ 'cd-card-hidden': hidden }" @tap.stop>
+			<text class="cd-title">{{ title }}</text>
+			<text v-if="message.length > 0" class="cd-message">{{ message }}</text>
+			<view class="cd-main" :class="{ 'cd-main-danger': danger }" @tap="handleConfirm">
+				<text class="cd-main-text">{{ confirmText }}</text>
+			</view>
+			<view v-if="cancelText.length > 0" class="cd-cancel" @tap="handleCancel">
+				<text class="cd-cancel-text">{{ cancelText }}</text>
+			</view>
+		</view>
+	</view>
+</template>
+
+<script lang="ts" setup>
+	const props = defineProps({
+		visible: {
+			type: Boolean,
+			default: false
+		},
+		title: {
+			type: String,
+			default: ''
+		},
+		message: {
+			type: String,
+			default: ''
+		},
+		confirmText: {
+			type: String,
+			default: '确定'
+		},
+		cancelText: {
+			type: String,
+			default: '取消'
+		},
+		// 危险操作（删除、覆盖数据）用红色主按钮
+		danger: {
+			type: Boolean,
+			default: false
+		}
+	})
+
+	const emit = defineEmits<{
+		(e : 'confirm') : void
+		(e : 'cancel') : void
+	}>()
+
+	// 关闭动画期间保持挂载，动画跑完再卸载
+	const keepMounted = ref(false)
+	// 隐藏态。挂载时先处于隐藏态，下一帧再切回来，transition 才有起止两个值
+	const hidden = ref(false)
+
+	watch(() => props.visible, (value : boolean) => {
+		if (value) {
+			keepMounted.value = true
+			hidden.value = true
+			// 让隐藏态先落到原生视图上，隔一帧再切换，否则两次赋值会被合并成一次
+			setTimeout(() => {
+				hidden.value = false
+			}, 32)
+		} else {
+			hidden.value = true
+			setTimeout(() => {
+				keepMounted.value = false
+			}, 220)
+		}
+	})
+
+	function handleConfirm() {
+		emit('confirm')
+	}
+
+	function handleCancel() {
+		emit('cancel')
+	}
+</script>
+
+<style lang="scss" scoped>
+	.cd-mask {
+		position: fixed;
+		left: 0;
+		top: 0;
+		z-index: 60;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		width: 100%;
+		height: 100%;
+		background-color: rgba(0, 0, 0, 0.62);
+		/* 用 transition 而不是 @keyframes：元素刚挂载时 keyframes 会先按终态画一帧再重播，
+		   看起来就是「闪一下」；transition 只要先落到隐藏态就不会有这个问题 */
+		opacity: 1;
+		transition-property: opacity;
+		transition-duration: 200ms;
+		transition-timing-function: ease-out;
+	}
+
+	.cd-mask-hidden {
+		opacity: 0;
+	}
+
+	.cd-card {
+		display: flex;
+		flex-direction: column;
+		width: 300px;
+		padding: 26px 18px 10px;
+		box-sizing: border-box;
+		border-radius: 22px;
+		background-color: #1c1c1e;
+		transform: scale(1);
+		transition-property: transform;
+		transition-duration: 200ms;
+		transition-timing-function: ease-out;
+	}
+
+	.cd-card-hidden {
+		transform: scale(0.94);
+	}
+
+	.cd-title {
+		width: 100%;
+		color: #ffffff;
+		font-size: 18px;
+		font-weight: 600;
+		text-align: center;
+	}
+
+	.cd-message {
+		width: 100%;
+		margin-top: 12px;
+		color: #8e8e93;
+		font-size: 13px;
+		line-height: 19px;
+		text-align: center;
+	}
+
+	.cd-main {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		width: 100%;
+		height: 48px;
+		margin-top: 22px;
+		border-radius: 12px;
+		background-color: #2fc65b;
+	}
+
+	.cd-main-danger {
+		background-color: #ff3b30;
+	}
+
+	.cd-main-text {
+		color: #ffffff;
+		font-size: 16px;
+		font-weight: 600;
+	}
+
+	.cd-cancel {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		width: 100%;
+		height: 46px;
+		margin-top: 4px;
+	}
+
+	.cd-cancel-text {
+		color: #c7c7cc;
+		font-size: 15px;
+	}
+</style>

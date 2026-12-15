@@ -1,0 +1,741 @@
+<template>
+	<view class="call-page">
+		<!-- 背景：角色全身图铺满，上下各压一层渐变，让文字有对比度 -->
+		<image class="call-bg" :src="toDisplaySrc(heroImage)" mode="aspectFill"></image>
+		<view class="call-shade-top"></view>
+		<view class="call-shade-bottom"></view>
+
+		<view class="call-content">
+			<view class="call-status-bar"></view>
+
+			<text class="call-name">{{ roleName }}</text>
+
+			<view class="call-status-pill">
+				<view class="status-dot" :class="dotClass"></view>
+				<text class="status-text">{{ statusLabel }}</text>
+				<text v-if="showTimer" class="status-timer">{{ elapsedText }}</text>
+			</view>
+
+			<!-- 中间留白，把人物让出来 -->
+			<view class="call-spacer"></view>
+
+			<!-- 用户自己说的话用绿底白字区分，助手的话保持深色气泡 -->
+			<view class="subtitle-bubble" :class="{ 'subtitle-bubble-user': subtitleFromUser }">
+				<text class="subtitle-text">{{ subtitle }}</text>
+			</view>
+
+			<view class="wave">
+				<view v-for="(barClass, index) in WAVE_CLASSES" :key="index"
+					:class="isSpeaking ? barClass : barClass + ' wave-idle'"></view>
+			</view>
+
+			<view class="hangup-btn" @tap="hangUp">
+				<!-- 用 PNG 不用 SVG：鸿蒙端 image 组件不渲染 SVG，图标会整块空白 -->
+				<image class="hangup-icon" src="/static/icons/call.png" mode="aspectFit"></image>
+			</view>
+			<text class="hangup-label">点击挂断</text>
+		</view>
+	</view>
+
+	<!-- 返回键拦截：先问一句要不要挂断，不能直接退出把通话掐掉 -->
+	<confirm-dialog :visible="hangupAskVisible" title="结束通话" :message="hangupAskMessage"
+		confirm-text="挂断" cancel-text="继续通话" :danger="true" @confirm="onHangupConfirm" @cancel="onHangupCancel" />
+</template>
+
+<script lang="ts" setup>
+	import { XiaozhiClient } from '@/services/xiaozhi.uts'
+	import { PcmCapture, PcmPlayer, requestMicPermission, PLAY_SAMPLE_RATE } from '@/services/pcm-audio.uts'
+
+	type CallTarget = {
+		name : string
+		image : string
+		mac : string
+		address : string
+	}
+
+	// 和 index 页面约定的存储 key，进页面时读一次，不靠 URL 传参（路径里有斜杠，转码容易踩坑）
+	const CALL_TARGET_KEY = 'xiaozhi_call_target'
+
+	const roleName = ref('Amy')
+	const heroImage = ref('/static/amy-v4.jpg')
+
+	// connecting | listening | speaking | error | closed
+	const status = ref('connecting')
+	const subtitle = ref('正在接通…')
+	// 这句话是谁说的：true = 用户自己的识别结果（绿底），false = 助手/系统提示（深色）
+	const subtitleFromUser = ref(false)
+
+	// 统一入口：避免以后新增提示语时忘了把绿底标记清回去
+	function setSubtitle(text : string, fromUser : boolean) {
+		subtitle.value = text
+		subtitleFromUser.value = fromUser
+	}
+
+	const elapsed = ref(0)
+	let timer = 0
+	// 静音监测定时器：麦克风一直没声音时给用户提示、并自动换一次采集源
+	let micTimer = 0
+	// 进入说话态的时刻。全双工后 speaking 只影响 UI 波形，上行照发；
+	// 这个时间戳只用于「服务端漏发 tts stop 时把 UI 从说话态放出来」的硬上限。
+	let speakingSince = 0
+	let hungUp = false
+	// 返回键确认弹窗：安卓返回键不再直接挂断，先弹这个问一句
+	const hangupAskVisible = ref(false)
+	let client : XiaozhiClient | null = null
+	let capture : PcmCapture | null = null
+	let player : PcmPlayer | null = null
+	// 纯 PCM：上行采集固定 16k，下行采样率取服务端 hello 回显（见 client.downlinkSampleRate）。
+	// 裸 PCM 没有容器头，播放器只能按回显建轨，否则变调。
+	// 连续几秒没采到任何声音（峰值≈0），用来判断麦克风是不是根本没在给数据
+	let silentSeconds = 0
+	// 静音自愈走到第几步：0 未动 / 1 已换通话源 / 2 已重建 MIC
+	let silentStep = 0
+	// startAudio 重入锁：onConnected 一旦被回调两次（重连、hello 重复），
+	// 会同时起两个播放器和两个采集定时器，上行数据翻倍、互相抢音频设备。
+	let audioStarting = false
+	// 回声兜底开关：AEC 正常时保持全双工（false）；如果真机上仍能听到「助手刚说的话
+	// 被当成用户输入又上传」，把它改成 true —— 助手说话期间不发上行帧。
+	// 纯 JS 常量，热更新即可生效，不需要重新打包。
+	const GATE_UPLINK_ON_TTS = false
+
+	// 波形柱子的高度/延迟预先写成 class 字符串，模板里不做运算
+	const WAVE_CLASSES : string[] = [
+		'wave-bar wave-h-2 wave-d-1', 'wave-bar wave-h-3 wave-d-2', 'wave-bar wave-h-4 wave-d-3', 'wave-bar wave-h-3 wave-d-4',
+		'wave-bar wave-h-5 wave-d-1', 'wave-bar wave-h-4 wave-d-2', 'wave-bar wave-h-3 wave-d-3', 'wave-bar wave-h-5 wave-d-4',
+		'wave-bar wave-h-4 wave-d-1', 'wave-bar wave-h-5 wave-d-2', 'wave-bar wave-h-3 wave-d-3', 'wave-bar wave-h-5 wave-d-4',
+		'wave-bar wave-h-4 wave-d-1', 'wave-bar wave-h-5 wave-d-2', 'wave-bar wave-h-3 wave-d-3', 'wave-bar wave-h-4 wave-d-4',
+		'wave-bar wave-h-4 wave-d-1', 'wave-bar wave-h-3 wave-d-2', 'wave-bar wave-h-5 wave-d-3', 'wave-bar wave-h-4 wave-d-4',
+		'wave-bar wave-h-5 wave-d-1', 'wave-bar wave-h-3 wave-d-2', 'wave-bar wave-h-5 wave-d-3', 'wave-bar wave-h-4 wave-d-4',
+		'wave-bar wave-h-5 wave-d-1', 'wave-bar wave-h-3 wave-d-2', 'wave-bar wave-h-4 wave-d-3', 'wave-bar wave-h-5 wave-d-4',
+		'wave-bar wave-h-3 wave-d-1', 'wave-bar wave-h-4 wave-d-2', 'wave-bar wave-h-3 wave-d-3', 'wave-bar wave-h-2 wave-d-4'
+	]
+
+	const isSpeaking = computed(() : boolean => status.value === 'speaking')
+	const showTimer = computed(() : boolean => status.value === 'listening' || status.value === 'speaking')
+
+	const statusLabel = computed(() : string => {
+		const value = status.value
+		if (value === 'connecting') return '正在接通'
+		if (value === 'speaking') return '正在说话'
+		if (value === 'listening') return '正在聆听'
+		if (value === 'error') return '连接失败'
+		return '已断开'
+	})
+
+	const dotClass = computed(() : string => {
+		const value = status.value
+		if (value === 'error') return 'status-dot-error'
+		if (value === 'connecting') return 'status-dot-wait'
+		if (value === 'closed') return 'status-dot-idle'
+		return ''
+	})
+
+	const hangupAskMessage = computed(() : string => {
+		return '确定要挂断和 ' + roleName.value + ' 的通话吗？'
+	})
+
+	const elapsedText = computed(() : string => {
+		const mm = Math.floor(elapsed.value / 60)
+		const ss = elapsed.value % 60
+		return pad2(mm) + ':' + pad2(ss)
+	})
+
+	function pad2(value : number) : string {
+		return value < 10 ? '0' + value.toString() : value.toString()
+	}
+
+	function delay(ms : number) : Promise<void> {
+		return new Promise<void>((resolve) => {
+			setTimeout(() => {
+				resolve()
+			}, ms)
+		})
+	}
+
+	function loadTarget() : CallTarget | null {
+		const raw = uni.getStorageSync(CALL_TARGET_KEY) as string
+		if (raw == null || raw.length === 0) return null
+		try {
+			const target = JSON.parse<CallTarget>(raw)
+			if (target.name.length > 0) roleName.value = target.name
+			if (target.image.length > 0) heroImage.value = target.image
+			return target
+		} catch (e) {
+			console.log('读取通话对象失败', e)
+			return null
+		}
+	}
+
+	onMounted(() => {
+		const target = loadTarget()
+		if (target == null) {
+			status.value = 'error'
+			setSubtitle('没有找到要通话的角色', false)
+			return
+		}
+		if (target.address.length === 0) {
+			status.value = 'error'
+			setSubtitle('还没设置 OTA 地址，请回角色设置里填写后再拨号', false)
+			return
+		}
+		startCall(target.address, target.mac)
+	})
+
+	async function startCall(otaUrl : string, deviceId : string) {
+		status.value = 'connecting'
+		setSubtitle('正在接通…', false)
+
+		client = new XiaozhiClient({
+			onConnected: () => {
+				status.value = 'listening'
+				setSubtitle('你好呀，很高兴见到你，跟我聊天吧~', false)
+				startTimer()
+				startAudio()
+			},
+			onClosed: (reason : string) => {
+				status.value = 'closed'
+				setSubtitle(reason, false)
+				stopAudio()
+				stopTimer()
+			},
+			onError: (message : string) => {
+				// 挂断过程中链路的报错一律不上屏：页面正在退出，
+				// 弹出来只会让用户以为挂断失败
+				if (hungUp) return
+				status.value = 'error'
+				setSubtitle(message, false)
+			},
+			onUserText: (text : string) => {
+				// 把识别结果直接显示出来：以前这里什么都不做，用户对着手机说话时界面上
+				// 一点反馈都没有，很容易误判成「麦克风没录上」。助手的回复会马上覆盖它。
+				setSubtitle(text, true)
+			},
+			onAssistantText: (text : string) => {
+				setSubtitle(text, false)
+			},
+			onSpeaking: (speaking : boolean) => {
+				if (status.value === 'error' || status.value === 'closed') return
+				status.value = speaking ? 'speaking' : 'listening'
+				// 只在进入说话态时打点，不能每次收下行帧都刷（那样硬上限永远不触发）
+				if (speaking) speakingSince = Date.now()
+			},
+			onAudio: (frame : ArrayBuffer) => {
+				// 全双工：下行音频只管灌播放器，不再刷新状态时间戳、不掐上行。
+				const target = player
+				if (target == null || frame.byteLength <= 0) return
+				// 服务端下发的是裸 PCM（16bit 小端），直接灌给 AudioTrack，不解码、不重采样
+				target.write(frame)
+			}
+		})
+
+		const currentClient = client
+		if (currentClient == null) return
+		try {
+			await currentClient.connect(otaUrl, deviceId)
+		} catch (e) {
+			// 原生异常 / 普通对象强转 Error 会二次崩溃（项目里另一处已踩过这个坑），
+			// 统一走安全的字符串化，并把原始异常打进日志，避免界面只显示英文的
+			// "undefined is not callable" 这种用户看不懂、开发也定位不了的错误。
+			console.log('[call] connect 异常：' + describeError(e))
+			status.value = 'error'
+			setSubtitle(describeError(e), false)
+		}
+	}
+
+	// 异常安全转文本：Error、原生异常、普通对象、字符串都能吞，绝不二次抛。
+	function describeError(e : any) : string {
+		if (e == null) return '未知错误'
+		try {
+			const msg = e.message
+			if (typeof msg === 'string' && msg.length > 0) {
+				// JS 引擎的英文原始报错（如 undefined is not callable）对用户没意义，
+				// 换成可操作的中文提示；原文已在上面的 console.log 里留档。
+				if (msg.indexOf('not callable') >= 0 || msg.indexOf('not a function') >= 0) {
+					return '语音服务初始化失败，请重装自定义基座后重试'
+				}
+				return msg
+			}
+			const text = String(e)
+			if (text.length > 0 && text !== '[object Object]') return text
+		} catch (ignore) {
+			// 取 message 本身就抛异常，落到下面的兜底
+		}
+		return '语音连接失败，请检查网络后重试'
+	}
+
+	// 音频链路：上行 16k 裸 PCM 直发，下行按服务端回显采样率直接灌 AudioTrack
+	async function startAudio() {
+		// 原生插件没打进基座时，pcmStartPlayer/pcmPeak 这类调用会直接抛异常。
+		// async 函数里抛异常不 catch 会静默死掉，现象就是「只有欢迎语、说话没反应、
+		// 连一条诊断日志都没有」。分步打点 + 兜底，下次看日志就知道卡在哪一步。
+		console.log('[audio] startAudio 进入')
+		// 已经有一套在跑（或正在起）就不再重复起，否则两套采集会同时上行
+		if (audioStarting || capture != null || player != null) {
+			console.log('[audio] 已有音频链路，跳过重复启动')
+			return
+		}
+		audioStarting = true
+		try {
+			// 三端统一：先拿权限，再起采集。
+			// iOS 上播放和采集共用同一个 AVAudioSession（.playAndRecord + .voiceChat），
+			// 没有麦克风权限时激活会被系统拒绝，播放器跟着起不来，所以权限必须最先拿。
+			const granted = await requestMicPermission()
+			if (!granted) {
+				setSubtitle('没有录音权限，请到系统设置里允许后再拨', false)
+				audioStarting = false
+				return
+			}
+			console.log('[audio] 权限 OK')
+			// 权限框刚关掉，等一帧再开采集，避免个别机型在弹框动画里初始化失败
+			await delay(120)
+
+			// 播放器先起，采集后起。
+			// 「先采集」会拿到 -10875（CannotDoInCurrentContext）：session 刚激活，
+			// 只有 input tap、没有 output 连接的 engine 直接 start 会被拒。
+			// 播放器这条路径已经验证稳定（先把 engine 正常跑起来），
+			// 采集再在运行中的 engine 上装 tap，两边都不受影响。
+			// 下行采样率取服务端 hello 回显，裸 PCM 没有容器头，播放器只能按这个值建轨
+			const currentClient = client
+			const downRate = currentClient == null ? PLAY_SAMPLE_RATE : currentClient.downlinkSampleRate
+			const downCh = currentClient == null ? 1 : currentClient.downlinkChannels
+			const newPlayer = new PcmPlayer()
+			console.log('[audio] 调 pcmStartPlayer rate=' + downRate + ' ch=' + downCh)
+			const playerOk = newPlayer.start(downRate, downCh)
+			console.log('[audio] pcmStartPlayer 返回 ' + playerOk)
+			player = playerOk ? newPlayer : null
+			if (!playerOk) {
+				newPlayer.stop()
+				// lastError 本身已经是完整句子，别再拼前缀叠成「失败 失败」
+				setSubtitle(newPlayer.lastError, false)
+				audioStarting = false
+				return
+			}
+			console.log('[audio] 播放器 OK rate=' + downRate)
+
+			silentSeconds = 0
+			silentStep = 0
+			// 累计真正推给 WS 的帧数：区分「采集没出帧」和「帧出了但没发出去」
+			let sentFrames = 0
+			// 被兜底开关挡下的帧数（GATE_UPLINK_ON_TTS=true 时才有值）
+			let gatedFrames = 0
+			const newCapture = new PcmCapture((pcm : ArrayBuffer) => {
+				// 全双工：助手说话时也持续上行，打断（barge-in）交给服务端 VAD。
+				// 回声由原生层 AEC 消除（Android: VOICE_COMMUNICATION + AcousticEchoCanceler；
+				// iOS: AVAudioEngine 的 VoiceProcessingIO，即 setVoiceProcessingEnabled）。
+				// 这里默认不掐上行，否则「助手说话时插话」永远传不上去。
+				const target = client
+				if (target == null) return
+				if (GATE_UPLINK_ON_TTS && status.value === 'speaking') {
+					gatedFrames = gatedFrames + 1
+					return
+				}
+				// 服务端 PCM 分支不重采样：采集端已固定 16k/1920字节每帧，直接透传
+				target.sendAudio(pcm)
+				sentFrames = sentFrames + 1
+			})
+			capture = newCapture
+			const ok = newCapture.start()
+			if (!ok) {
+				// 别再拼「麦克风打不开：xxx」叠两层，原因本身已经写清楚了；
+				// 更细的原生失败原因在 [mic] 那行日志的诊断串里
+				setSubtitle(newCapture.lastError, false)
+				// 起失败就丢掉引用：留着会被 startAudio 的重入判断当成「已有链路」，重试永远进不来
+				capture = null
+				audioStarting = false
+				return
+			}
+			console.log('[audio] 采集 OK')
+
+			// 麦克风静音监测：一直读不到声音时做底层自愈（不弹任何提示）
+			// 诊断计数：每 5 秒打一次自检行，排查「连上但说话没反应」时看这行
+			let diagTick = 0
+			micTimer = setInterval(() => {
+				const current = capture
+				if (current == null) return
+				diagTick = diagTick + 1
+				// 每秒只取一次峰值：原生侧读取即清零，返回的是「最近这一秒」的峰值。
+				// 必须复用同一个值，不能 diagnostics 和判断各取一次（第二次一定读到 0）。
+				const secPeak = current.peak()
+				if (diagTick % 5 === 0) {
+					console.log('[mic] ' + current.diagnostics() + ' peak=' + secPeak + ' sent=' + sentFrames + ' gated=' + gatedFrames + ' st=' + status.value)
+					const p = player
+					if (p != null) console.log('[play] ' + p.diagnostics())
+				}
+				if (secPeak < 20) {
+					silentSeconds = silentSeconds + 1
+					// 静音只做底层自愈，不往字幕上弹任何提示。
+					// 用户明确不要「没听到声音」「声音小」这类打扰，界面只显示服务端真正说的话。
+					if (silentSeconds === 4 && silentStep === 0) {
+						// 全双工下默认已是通话源（带 AEC），这里重开一次做幂等自愈
+						silentStep = 1
+						current.switchToVoiceComm()
+					} else if (silentSeconds === 8 && silentStep === 1) {
+						// 第一次 open 得到的是哑录音器时，只有重开才恢复。
+						// 必须传 -1 沿用当前通话源（带 AEC）；传 1 会切到无 AEC 的 MIC，
+						// 全双工下外放回声会串回来变成自问自答。
+						silentStep = 2
+						current.reopen(-1)
+					}
+				} else {
+					silentSeconds = 0
+				}
+			}, 1000)
+		// 起完了释放锁：此时 capture/player 都不是 null，后续重复调用由上面的判断挡住
+		audioStarting = false
+		} catch (e) {
+			// 不能直接 (e as Error).message：原生异常强转会二次崩溃。
+			// String() 对 Error / Kotlin 异常 / 普通对象都安全，先打出来定位。
+			const detail = String(e)
+			console.log('[audio] 启动异常：' + detail)
+			// 以前这里只打日志，界面上什么都没发生：通话显示「正在聆听」，但麦克风根本没开，
+			// 用户只会觉得「连上了但说话没反应」。真实故障必须上屏，不能吞掉。
+			setSubtitle('音频启动失败，请重试（' + detail + '）', false)
+			audioStarting = false
+		}
+	}
+
+	function stopAudio() {
+		// 挂断时把重入锁一起清掉：startAudio 可能还卡在 await 权限/延时里，
+		// 不清的话下一次拨号会被「正在启动」的判断挡住
+		audioStarting = false
+		if (micTimer != 0) {
+			clearInterval(micTimer)
+			micTimer = 0
+		}
+		const currentCapture = capture
+		if (currentCapture != null) currentCapture.stop()
+		capture = null
+		const currentPlayer = player
+		if (currentPlayer != null) currentPlayer.stop()
+		player = null
+	}
+
+	function startTimer() {
+		stopTimer()
+		elapsed.value = 0
+		timer = setInterval(() => {
+			elapsed.value = elapsed.value + 1
+			// 说话态兜底：只管 UI。服务端漏发 tts stop 时，说话态会一直挂着（波形不停、
+			// 状态显示「正在说话」）。全双工下行不影响上行，这里纯粹是把 UI 放出来。
+			// 阈值取 15 秒，远长于正常 TTS 句子，避免长句说到一半被误切成聆听。
+			if (status.value === 'speaking' && speakingSince > 0 && Date.now() - speakingSince > 15000) {
+				status.value = 'listening'
+			}
+		}, 1000)
+	}
+
+	function stopTimer() {
+		if (timer != 0) {
+			clearInterval(timer)
+			timer = 0
+		}
+	}
+
+	function hangUp() {
+		// 连点两下挂断会 navigateBack 两次，把拨号页也退掉
+		if (hungUp) return
+		hungUp = true
+		hangupAskVisible.value = false
+		stopTimer()
+		stopAudio()
+		const target = client
+		client = null
+		if (target != null) target.disconnect()
+		uni.navigateBack()
+	}
+
+	function onHangupConfirm() {
+		hangUp()
+	}
+
+	function onHangupCancel() {
+		hangupAskVisible.value = false
+	}
+
+	onUnload(() => {
+		// 页面销毁一定要断连并停掉音频，否则麦克风会一直被占着
+		stopTimer()
+		stopAudio()
+		const target = client
+		client = null
+		if (target != null) target.disconnect()
+	})
+
+	// 安卓实体返回键：通话中先弹确认，不能直接退出把音频链路丢在半路
+	onBackPress((options : OnBackPressOptions) : boolean => {
+		if (options.from === 'navigateBack') return false
+		if (hungUp) return false
+		// 弹窗已经开着，再按一次返回就当取消
+		if (hangupAskVisible.value) {
+			hangupAskVisible.value = false
+			return true
+		}
+		// 连接失败/已断开时没有可挂断的通话，直接退出，别把用户困在弹窗里
+		const value = status.value
+		if (value === 'error' || value === 'closed') return false
+		hangupAskVisible.value = true
+		return true
+	})
+
+	// 应用私有目录的绝对路径要补 file:// 才能被 image 读取，/static 不能加
+	function toDisplaySrc(path : string) : string {
+		if (path.startsWith('file://') || path.startsWith('http')) return path
+		if (path.startsWith('/storage') || path.startsWith('/sdcard') || path.startsWith('/data')) {
+			return 'file://' + path
+		}
+		return path
+	}
+</script>
+
+<style lang="scss" scoped>
+	.call-page {
+		position: relative;
+		display: flex;
+		flex-direction: column;
+		width: 100%;
+		height: 100%;
+		background-color: #0a1118;
+		overflow: hidden;
+	}
+
+	.call-bg {
+		position: absolute;
+		left: 0;
+		top: 0;
+		width: 100%;
+		height: 100%;
+		/* 从铺满状态慢慢放大（1→1.06），全程不露黑边，主体轻微变大；forwards 停在终态 */
+		transform-origin: center center;
+		animation-name: bg-zoom-in;
+		animation-duration: 2400ms;
+		animation-timing-function: ease-out;
+		animation-fill-mode: forwards;
+	}
+
+	@keyframes bg-zoom-in {
+		from {
+			transform: scale(1);
+			opacity: 0.6;
+		}
+
+		to {
+			transform: scale(1.06);
+			opacity: 1;
+		}
+	}
+
+	/* 顶部压暗，标题压在人物头顶的空白区也看得清 */
+	.call-shade-top {
+		position: absolute;
+		left: 0;
+		top: 0;
+		width: 100%;
+		height: 260px;
+		background: linear-gradient(to bottom, rgba(0, 0, 0, 0.55), rgba(0, 0, 0, 0));
+	}
+
+	/* 底部压黑，字幕/波形/挂断按钮都落在这块上 */
+	.call-shade-bottom {
+		position: absolute;
+		left: 0;
+		bottom: 0;
+		width: 100%;
+		height: 460px;
+		background: linear-gradient(to top, rgba(0, 0, 0, 0.94), rgba(0, 0, 0, 0));
+	}
+
+	.call-content {
+		position: relative;
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		width: 100%;
+		height: 100%;
+		padding-bottom: 30px;
+		box-sizing: border-box;
+	}
+
+	.call-status-bar {
+		flex-shrink: 0;
+		width: 100%;
+		height: var(--status-bar-height);
+	}
+
+	.call-name {
+		margin-top: 14px;
+		color: #ffffff;
+		font-size: 34px;
+		font-weight: 700;
+	}
+
+	.call-status-pill {
+		display: flex;
+		flex-direction: row;
+		align-items: center;
+		justify-content: center;
+		height: 30px;
+		margin-top: 12px;
+		padding: 0 13px;
+		border-radius: 15px;
+		background-color: rgba(0, 0, 0, 0.38);
+	}
+
+	.status-dot {
+		width: 8px;
+		height: 8px;
+		margin-right: 7px;
+		border-radius: 4px;
+		background-color: #2fc65b;
+	}
+
+	/* 连接中琥珀色、失败红色、断开灰色 —— 用颜色代替额外文字 */
+	.status-dot-wait {
+		background-color: #ffb340;
+	}
+
+	.status-dot-error {
+		background-color: #ff5b5b;
+	}
+
+	.status-dot-idle {
+		background-color: #7d8288;
+	}
+
+	.status-text {
+		color: #e8e9eb;
+		font-size: 13px;
+	}
+
+	.status-timer {
+		margin-left: 8px;
+		color: #b0b3b8;
+		font-size: 13px;
+	}
+
+	.call-spacer {
+		flex: 1;
+		min-height: 0;
+	}
+
+	.subtitle-bubble {
+		max-width: 300px;
+		margin-bottom: 20px;
+		padding: 10px 16px;
+		border-radius: 14px;
+		background-color: rgba(18, 18, 20, 0.78);
+	}
+
+	/* 用户自己的话：绿底白字。必须写在 .subtitle-bubble 之后，
+	   同权重下靠源码顺序覆盖背景色。
+	   绿比页面主绿 #2fc65b 深一档：纯主绿配白字在户外屏幕上看不清。 */
+	.subtitle-bubble-user {
+		background-color: #16a34a;
+	}
+
+	.subtitle-text {
+		color: #ffffff;
+		font-size: 15px;
+		line-height: 21px;
+		text-align: center;
+	}
+
+	.wave {
+		display: flex;
+		flex-direction: row;
+		align-items: center;
+		justify-content: center;
+		width: 100%;
+		height: 56px;
+		margin-bottom: 24px;
+	}
+
+	.wave-bar {
+		width: 5px;
+		margin-right: 4px;
+		border-radius: 3px;
+		background-color: #2fc65b;
+		animation-name: wave-scale;
+		animation-duration: 900ms;
+		animation-timing-function: ease-in-out;
+		animation-iteration-count: infinite;
+	}
+
+	/* 不在说话时波形停住，只留一条安静的频谱 */
+	.wave-idle {
+		animation-name: none;
+		transform: scaleY(0.3);
+	}
+
+	.wave-h-1 {
+		height: 14px;
+	}
+
+	.wave-h-2 {
+		height: 22px;
+	}
+
+	.wave-h-3 {
+		height: 30px;
+	}
+
+	.wave-h-4 {
+		height: 40px;
+	}
+
+	.wave-h-5 {
+		height: 50px;
+	}
+
+	.wave-d-1 {
+		animation-delay: 0ms;
+	}
+
+	.wave-d-2 {
+		animation-delay: 110ms;
+	}
+
+	.wave-d-3 {
+		animation-delay: 220ms;
+	}
+
+	.wave-d-4 {
+		animation-delay: 330ms;
+	}
+
+	.hangup-btn {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		width: 76px;
+		height: 76px;
+		border-radius: 38px;
+		background-color: #ff3b30;
+		box-shadow: 0 0 24px rgba(255, 59, 48, 0.45);
+	}
+
+	.hangup-icon {
+		width: 34px;
+		height: 34px;
+		transform: rotate(135deg);
+	}
+
+	.hangup-label {
+		margin-top: 10px;
+		color: #b0b3b8;
+		font-size: 13px;
+	}
+
+	@keyframes wave-scale {
+		0% {
+			transform: scaleY(0.32);
+		}
+
+		50% {
+			transform: scaleY(1);
+		}
+
+		100% {
+			transform: scaleY(0.32);
+		}
+	}
+</style>

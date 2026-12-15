@@ -1,0 +1,101 @@
+{
+	"name": "xiaozhi",
+	"appid": "__UNI__C0F8381",
+	"description": "xiaozhi-mobile",
+	"versionName": "0.1.0",
+	"versionCode": "100",
+	"uni-app-x": {
+		"vapor": true,
+		"styleIsolationVersion": "2",
+		"vapor-render-target": "bytecode",
+		"vapor-default-script-lang": "ts"
+	},
+	/* 快应用特有相关 */
+	"quickapp": {},
+	/* 小程序特有相关 */
+	"mp-weixin": {
+		"appid": "",
+		"setting": {
+			"urlCheck": false
+		},
+		"usingComponents": true
+	},
+	"mp-alipay": {
+		"usingComponents": true
+	},
+	"mp-baidu": {
+		"usingComponents": true
+	},
+	"mp-toutiao": {
+		"usingComponents": true
+	},
+	"vueVersion": "3",
+	"app": {
+		"distribute": {
+			"icons": {
+				"android": {
+					"hdpi": "static/logo/icon-hdpi.png",
+					"xhdpi": "static/logo/icon-xhdpi.png",
+					"xxhdpi": "static/logo/icon-xxhdpi.png",
+					"xxxhdpi": "static/logo/icon-xxxhdpi.png"
+				}
+			}
+		}
+	},
+	"app-android": {
+		"distribute": {
+			"modules": {},
+			"permissions": [
+				"<uses-permission android:name=\"android.permission.RECORD_AUDIO\"/>",
+				"<uses-permission android:name=\"android.permission.INTERNET\"/>",
+				"<uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\"/>",
+				"<uses-permission android:name=\"android.permission.MODIFY_AUDIO_SETTINGS\"/>"
+			],
+			"icons": {
+				"hdpi": "static/logo/xiaozhi-logo-hdpi.png",
+				"xhdpi": "static/logo/xiaozhi-logo-xhdpi.png",
+				"xxhdpi": "static/logo/xiaozhi-logo-xxhdpi.png",
+				"xxxhdpi": "static/logo/xiaozhi-logo-xxxhdpi.png"
+			},
+			"splashScreens": {
+				"default": {}
+      },
+      "abiFilters": [
+        "arm64-v8a"
+      ]
+		}
+	},
+	"app-ios": {
+		"distribute": {
+			"modules": {},
+			"icons": {
+				"appstore": "static/logo/xiaozhi-logo-ios.png"
+			},
+			"splashScreens": {}
+		}
+  },
+  "app-harmony": {
+    "distribute": {
+      "bundleName": "com.xinnan.xiaozhi.app",
+      "deviceTypes": [
+        "phone",
+        "tablet"
+      ],
+      "icons": {
+        "foreground": "static/logo/xiaozhi-logo.png",
+        "background": "static/logo/xiaozhi-logo.png"
+      },
+      "signingConfigs": {
+        "default": {
+          "storeFile": "",
+          "storePassword": "",
+          "keyAlias": "",
+          "keyPassword": "",
+          "certpath": "",
+          "profile": "",
+          "signAlg": ""
+        }
+      }
+    }
+  }
+}

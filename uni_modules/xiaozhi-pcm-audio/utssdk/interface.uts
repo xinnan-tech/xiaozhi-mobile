@@ -1,0 +1,100 @@
+/**
+ * xiaozhi-pcm-audio 接口定义
+ *
+ * 只做一件事：把 Android 的 AudioRecord / AudioTrack 暴露成几个同步函数，
+ * 让蒸汽模式（页面跑 js）下的通话页能边采边发、边收边播。
+ *
+ * 为什么一定要做成 uts 插件：蒸汽模式下页面和普通 .uts 文件都会被 uts2js 编译成 JS，
+ * 只有 uni_modules 下 utssdk 里的代码才编译成 Kotlin，才能 import android.media.*。
+ */
+
+/**
+ * 开始采集
+ * @param sampleRate 采样率，服务端协商的是 24000
+ * @param frameBytes 每帧字节数，插件内部凑够这么多才通过 pcmRead 返回（24kHz/单声道/60ms = 2880）
+ * @returns 是否成功打开麦克风
+ */
+export type PcmStartCapture = (sampleRate : number, frameBytes : number) => boolean
+
+/**
+ * 非阻塞读一次
+ * @returns 当前可读的 PCM 字节；没有数据时返回空 ArrayBuffer（长度 0）
+ */
+export type PcmRead = () => ArrayBuffer
+
+/**
+ * 停止采集并释放 AudioRecord
+ */
+export type PcmStopCapture = () => void
+
+/**
+ * 开始播放（AudioTrack MODE_STREAM）
+ * @param sampleRate 采样率，必须和解码器真实输出采样率一致，否则会变调
+ * @param channels 声道数（1 或 2），必须和解码器真实输出声道数一致；
+ *                 立体声 PCM 灌进单声道轨道会半速 + 失真
+ */
+export type PcmStartPlayer = (sampleRate : number, channels : number) => boolean
+
+/**
+ * 写入一帧 PCM，非阻塞，塞不下就丢（宁可丢也不卡 UI）
+ */
+export type PcmWrite = (pcm : ArrayBuffer) => void
+
+/**
+ * 停止播放并释放 AudioTrack
+ */
+export type PcmStopPlayer = () => void
+
+/**
+ * 采集自检：返回一行诊断信息（轮询次数、读到多少字节、AudioRecord 状态等）
+ * 只在排查「录不到音」时用，正式逻辑不依赖它
+ */
+export type PcmDiagnostics = () => string
+
+/**
+ * 最近一帧的真实峰值（按 16bit 小端还原有符号样本，0~32767）
+ * 静音时≈0，正常说话通常 >500。用来判断「录到了但全是静音」
+ */
+export type PcmPeak = () => number
+
+/**
+ * 播放自检：返回一行诊断信息（写入总字节、失败次数、最后一次 write 的返回值）
+ *
+ * 排查「有字幕但没声音」时用：write 返回 -1/-2 说明 AudioTrack 拒收（参数不匹配），
+ * 一直 0 说明播放器根本没起来，只有正常递减的正数才代表音频真的进了播放缓冲。
+ */
+export type PcmPlayerDiag = () => string
+
+/**
+ * 原地切换到 VOICE_COMMUNICATION 采集源（同时把 AudioManager 切到通话模式）
+ *
+ * 有些机型上 MIC 源能正常 read 但数据全是 0（被系统按通话/降噪策略处理掉了），
+ * 这时候换成通话源 + MODE_IN_COMMUNICATION 才有声音。返回是否切换成功。
+ */
+export type PcmSwitchToVoiceComm = () => boolean
+
+/**
+ * 关掉当前采集并用**指定采集源**重新打开（不换源时传 -1 表示沿用上次的源）
+ *
+ * 和 PcmSwitchToVoiceComm 的区别：这个连 AudioRecord 实例都重建，用于
+ * 「第一次 open 拿到的是一个哑的录音器」那类机型 —— 只换源不重建是修不回来的。
+ * @returns 是否成功
+ */
+export type PcmReopen = (source : number) => boolean
+
+/**
+ * 当前是否已经拿到录音权限
+ */
+export type PcmHasPermission = () => boolean
+
+/**
+ * 触发系统授权框（不等待结果）
+ *
+ * 走 UTSAndroid.requestSystemPermission，只弹系统框，**不会打开麦克风**。
+ * 之前是借 uni.getRecorderManager 弹框的，那个 MediaRecorder 释放不干净，
+ * 会和后面的 AudioRecord 抢输入设备——抢输的一方只能读到全 0 的静音数据。
+ *
+ * 这里刻意不接收回调：授权结果由 js 侧轮询 pcmHasPermission 获取，
+ * 避免原生线程回调 js 带来的跨线程问题。
+ */
+export type PcmRequestPermission = () => void

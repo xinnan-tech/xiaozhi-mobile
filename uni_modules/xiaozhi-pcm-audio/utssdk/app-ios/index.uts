@@ -1,0 +1,74 @@
+/**
+ * xiaozhi-pcm-audio — iOS 平台入口（UTS 包装层）
+ *
+ * 真正的音频逻辑在 PcmAudioNative.swift（Swift 混编，AVAudioEngine 实现）。
+ * 这一层只做两件事：
+ *   1. 把 Swift 静态方法包装成和 Android 侧完全一致的同步函数签名
+ *   2. 收敛跨语言类型边界：写方向 ArrayBuffer.toData()，读方向 ArrayBuffer.fromData()，
+ *      无数据时返回长度 0 的空 ArrayBuffer（与 Android 侧 pcmRead 语义一致）
+ *
+ * 上层 services/pcm-audio.uts 看不到平台差异，同一套代码在 Android/iOS 都能跑。
+ */
+
+import { PcmStartCapture, PcmRead, PcmStopCapture, PcmStartPlayer, PcmWrite, PcmStopPlayer, PcmDiagnostics, PcmRequestPermission, PcmHasPermission, PcmPeak, PcmSwitchToVoiceComm, PcmReopen, PcmPlayerDiag } from '../interface.uts'
+
+// Swift 混编类：直接使用，无需 import 模块名（同目录 .swift 自动参与编译）
+// 注意 UTS 的 number 传给 Swift 的 Int 形参会做映射，无需手动 .toInt()
+
+export const pcmStartCapture : PcmStartCapture = function (sampleRate : number, frameBytes : number) : boolean {
+	return PcmAudioNative.startCapture(sampleRate, frameBytes)
+}
+
+export const pcmRead : PcmRead = function () : ArrayBuffer {
+	const data = PcmAudioNative.read()
+	if (data == null) {
+		return new ArrayBuffer(0)
+	}
+	// Swift Data -> ArrayBuffer（内存共享，无拷贝；js 侧同步消费后即释放）
+	return ArrayBuffer.fromData(data!)
+}
+
+export const pcmStopCapture : PcmStopCapture = function () : void {
+	PcmAudioNative.stopCapture()
+}
+
+export const pcmStartPlayer : PcmStartPlayer = function (sampleRate : number, channels : number) : boolean {
+	return PcmAudioNative.startPlayer(sampleRate, channels)
+}
+
+export const pcmWrite : PcmWrite = function (pcm : ArrayBuffer) : void {
+	// 在 UTS 层把 ArrayBuffer 转 Swift Data（toData 在 UTS 语法里明确支持）
+	PcmAudioNative.write(pcm.toData())
+}
+
+export const pcmStopPlayer : PcmStopPlayer = function () : void {
+	PcmAudioNative.stopPlayer()
+}
+
+export const pcmRequestPermission : PcmRequestPermission = function () : void {
+	PcmAudioNative.requestPermission()
+}
+
+export const pcmHasPermission : PcmHasPermission = function () : boolean {
+	return PcmAudioNative.hasPermission()
+}
+
+export const pcmPeak : PcmPeak = function () : number {
+	return PcmAudioNative.peak()
+}
+
+export const pcmSwitchToVoiceComm : PcmSwitchToVoiceComm = function () : boolean {
+	return PcmAudioNative.switchToVoiceComm()
+}
+
+export const pcmReopen : PcmReopen = function (source : number) : boolean {
+	return PcmAudioNative.reopen(source)
+}
+
+export const pcmDiagnostics : PcmDiagnostics = function () : string {
+	return PcmAudioNative.captureDiag()
+}
+
+export const pcmPlayerDiag : PcmPlayerDiag = function () : string {
+	return PcmAudioNative.playerDiag()
+}

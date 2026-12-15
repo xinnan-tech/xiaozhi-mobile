@@ -1,0 +1,444 @@
+// 小智语音服务客户端（uni-app x 版）
+// 协议来源：hmx-big-data/frontend/src/services/xiaozhi.ts
+// 差异：浏览器那套 getUserMedia + Web Audio 在 uvue 里没有，
+//      这里改成 uni.request + uni.connectSocket。音频走纯 PCM 裸流：
+//      上行固定 16k（服务端 VAD/ASR 按 16k 处理），下行按 hello 回显采样率播；
+//      采播原生 API 见 pcm-audio.uts。
+
+import { PLAY_SAMPLE_RATE } from '@/services/pcm-audio.uts'
+
+const CLIENT_ID = 'xiaozhi-mobile-app'
+// 心跳：服务端 120s 无语音会断，10s 一次 ping 足够保活
+const PING_INTERVAL = 10000
+// 超过 3 个心跳周期没 pong，判定链路已死
+const PONG_TIMEOUT = 30000
+
+// 只转义 URL query 里真正会出问题的字符：MAC 的冒号、Bearer 的空格、base64 的 +/=
+// 不用 encodeURIComponent 是因为 UTS 里对它的支持不确定，手写更稳
+function encodeParam(value : string) : string {
+	let out = ''
+	let i = 0
+	while (i < value.length) {
+		const ch = value.charAt(i)
+		if (ch === ':') {
+			out += '%3A'
+		} else if (ch === ' ') {
+			out += '%20'
+		} else if (ch === '+') {
+			out += '%2B'
+		} else if (ch === '/') {
+			out += '%2F'
+		} else if (ch === '=') {
+			out += '%3D'
+		} else {
+			out += ch
+		}
+		i++
+	}
+	return out
+}
+
+// 用户手填的地址可能不带协议、末尾带空格，这里统一收拾一下。
+// 空地址原样返回空串，由 connect 抛友好错误引导用户去设置页；不再回退到内置测试地址。
+function normalizeUrl(value : string) : string {
+	let url = value.trim()
+	if (url.length === 0) return ''
+	if (!url.startsWith('http://') && !url.startsWith('https://')) {
+		url = 'https://' + url
+	}
+	return url
+}
+
+export type XiaozhiCallbacks = {
+	onConnected : () => void
+	onClosed : (reason : string) => void
+	onError : (message : string) => void
+	onUserText : (text : string) => void
+	onAssistantText : (text : string) => void
+	onSpeaking : (speaking : boolean) => void
+	// 服务端下行的裸 PCM 帧
+	onAudio : (frame : ArrayBuffer) => void
+}
+
+export class XiaozhiClient {
+	private callbacks : XiaozhiCallbacks
+	private otaUrl : string = ''
+	private deviceId : string = ''
+	private socket : SocketTask | null = null
+	private sessionId : string = ''
+	private pingTimer : number = 0
+	private lastPongAt : number = 0
+	private heartbeatLost : boolean = false
+	private stopped : boolean = false
+	private lastAssistantText : string = ''
+	// 服务端 hello 回显的下行采样率。裸 PCM 没有容器头，播放器只能按这个值建轨。
+	downlinkSampleRate : number = PLAY_SAMPLE_RATE
+	downlinkChannels : number = 1
+	// onConnected 是否已经通知过上层：未绑定设备时 session_id 可能从 stt/tts 里补到，
+	// 后面再来 hello 就不能重复通知，否则通话页会 startTimer/startAudio 两次
+	private notified : boolean = false
+
+	constructor(callbacks : XiaozhiCallbacks) {
+		this.callbacks = callbacks
+	}
+
+	// 拨号：先用角色填的 OTA 地址换 WebSocket 地址，再建连；连上后由 onConnected 通知
+	// deviceId 用角色的 MAC，服务端靠它把设备绑到对应的智能体上
+	async connect(otaUrl : string, deviceId : string) : Promise<void> {
+		this.otaUrl = normalizeUrl(otaUrl)
+		// 没有 OTA 地址就直接拦下，别拿空 URL 去请求然后报一串看不懂的错。
+		// 通话页会捕获这个错误并显示文案，用户回设置页填好再拨即可。
+		if (this.otaUrl.length === 0) {
+			throw new Error('还没设置 OTA 地址，请到角色设置里填写')
+		}
+		this.deviceId = deviceId
+		this.stopped = false
+		this.heartbeatLost = false
+		this.sessionId = ''
+		// 重连要把「已通知接通」清零，否则第二次通话状态机会不动
+		this.notified = false
+
+		let wsUrl = ''
+		try {
+			wsUrl = await this.requestOta(this.otaUrl)
+		} catch (e) {
+			// 技术细节只进日志；界面统一给可操作的提示，让用户去核对地址
+			console.log('[ota] 请求失败：' + (e as Error).message)
+			throw new Error('OTA请求失败，请检查OTA地址是否正确')
+		}
+
+		// 1) connectSocket 必须传 success/fail/complete 之一，否则返回的是 Promise 而不是
+		//    SocketTask。之前一个回调都没传，拿到的 Promise 上没有 onOpen/onMessage，
+		//    调用即抛 "undefined is not callable"——这就是那个英文报错的真正来源。
+		// 2) 鸿蒙端的日志回显会占用一个全局 socket 连接，uni.onSocketOpen 那套全局 API
+		//    会与它冲突（注册不报错但永远不触发）。官方要求用 SocketTask 实例操作。
+		// 所以这里全平台统一走 task.onXxx，不用全局回调，也就不需要条件编译分流。
+		const self = this
+		let task : SocketTask | null = null
+		try {
+			task = uni.connectSocket({
+				url: wsUrl,
+				success: () => {},
+				fail: (_) => {},
+				complete: () => {}
+			})
+		} catch (e) {
+			console.log('[ws] connectSocket 抛异常：' + String(e))
+			throw new Error('语音连接创建失败，请重装基座后重试')
+		}
+		if (task == null) {
+			console.log('[ws] connectSocket 返回空')
+			throw new Error('语音连接创建失败，请重装基座后重试')
+		}
+		this.socket = task
+
+		task.onOpen(() => {
+			console.log('[ws] open')
+			self.sendHello()
+		})
+		task.onMessage((res) => {
+			const payload = res.data
+			if (typeof payload === 'string') {
+				console.log('[ws] recv ' + (payload as string))
+			}
+			self.handleMessage(payload)
+		})
+		task.onError((err) => {
+			console.log('[ws] error ' + err.errMsg)
+			if (self.stopped) return
+			self.callbacks.onError('语音连接出错：' + err.errMsg)
+		})
+		task.onClose((res) => {
+			console.log('[ws] close ' + res.code + ' ' + res.reason)
+			const hadSession = self.sessionId.length > 0
+			self.sessionId = ''
+			self.stopPing()
+			if (self.stopped) return
+			self.callbacks.onSpeaking(false)
+			if (hadSession) {
+				self.callbacks.onClosed(self.heartbeatLost ? '连接超时，已断开' : '连接已断开')
+			}
+		})
+	}
+
+	// 上行一帧裸 PCM（16kHz/16bit/单声道/60ms = 1920 字节），不做任何编码
+	sendAudio(pcm : ArrayBuffer) {
+		const task = this.socket
+		if (task == null || this.sessionId.length === 0) return
+		task.send({ data: pcm, success: () => {}, fail: (_) => {} })
+	}
+
+	disconnect() {
+		this.stopped = true
+		this.stopPing()
+		this.sessionId = ''
+		const task = this.socket
+		this.socket = null
+		if (task == null) return
+		// 关键：不能给 close 传 code。
+		// 蒸汽模式下页面和服务层都被编成 JS，`1000` 过桥后是 Double，而原生侧
+		// close 的 code 形参是 Int，强转直接抛 ClassCastException
+		// （java.lang.Double cannot be cast to java.lang.Integer）。
+		// 这个异常会被 socket 模块当成连接错误回抛到 onError，现象就是挂断后
+		// 界面弹一句「语音连接出错」。不传 code 走默认正常关闭，服务端行为一样。
+		try {
+			task.close({
+				success: () => {},
+				fail: (_) => {}
+			})
+		} catch (e) {
+			console.log('[ws] 关闭连接时异常（忽略）')
+		}
+	}
+
+	// ---- 内部实现 ----
+
+	// 设备信息用字符串拼，避免 UTS 里对象序列化的各种坑
+	private buildDeviceInfo() : string {
+		const id = this.deviceId
+		return '{"version":0,"uuid":"","application":{"name":"xiaozhi-mobile","version":"1.0.0","compile_time":"2026-01-01 00:00:00","idf_version":"4.4.3","elf_sha256":"xiaozhi"},"ota":{"label":"xiaozhi-mobile"},"board":{"type":"XiaozhiVoice","ssid":"xiaozhi-mobile","rssi":0,"channel":0,"ip":"0.0.0.0","mac":"' + id + '"},"flash_size":0,"minimum_free_heap_size":0,"mac_address":"' + id + '","chip_model_name":"","chip_info":{"model":0,"cores":0,"revision":0,"features":0},"partition_table":[{"label":"","type":0,"subtype":0,"address":0,"size":0}]}'
+	}
+
+	private requestOta(url : string) : Promise<string> {
+		return new Promise<string>((resolve, reject) => {
+			console.log('[ota] 请求 ' + url)
+			uni.request({
+				url: url,
+				method: 'POST',
+				timeout: 10000,
+				header: {
+					'Content-Type': 'application/json',
+					'Device-Id': this.deviceId,
+					'Client-Id': CLIENT_ID
+				},
+				data: this.buildDeviceInfo(),
+				success: (res) => {
+					if (res.statusCode < 200 || res.statusCode >= 300) {
+						console.log('[ota] HTTP ' + res.statusCode + ' body=' + this.describeData(res.data))
+						reject(new Error('OTA 请求失败（' + url + '）：HTTP ' + res.statusCode))
+						return
+					}
+					// res.data 在 App 端可能已经被解析成对象，web 端是字符串，两种都转成文本再解析
+					const raw = res.data
+					let text = ''
+					if (typeof raw === 'string') {
+						text = raw as string
+					} else {
+						text = JSON.stringify(raw)
+					}
+					console.log('[ota] 响应 ' + this.describeData(text))
+					let obj : UTSJSONObject | null = null
+					try {
+						obj = JSON.parseObject(text)
+					} catch (e) {
+						obj = null
+					}
+					const ws = obj == null ? null : obj.getJSON('websocket')
+					if (ws == null) {
+						reject(new Error('OTA 响应解析失败（' + url + '）：' + this.describeData(text)))
+						return
+					}
+					const wsUrl = ws.getString('url') ?? ''
+					const token = ws.getString('token') ?? ''
+					console.log('[ota] ws=' + wsUrl)
+					if (wsUrl.length === 0) {
+						reject(new Error('OTA 响应里没有 WebSocket 地址（' + url + '）'))
+						return
+					}
+					resolve(this.buildSocketUrl(wsUrl, token))
+				},
+				fail: (err) => {
+					console.log('[ota] fail ' + err.errMsg + ' code=' + err.errCode)
+					reject(new Error('OTA 请求失败（' + url + '）：' + err.errMsg))
+				}
+			})
+		})
+	}
+
+	// 日志用：把响应体压成一行短文本，避免控制台被大段 JSON 刷屏
+	private describeData(data : any) : string {
+		let value = ''
+		try {
+			value = JSON.stringify(data)
+		} catch (e) {
+			return '<unserializable>'
+		}
+		if (value.length > 300) return value.substring(0, 300) + '…'
+		return value
+	}
+
+	private buildSocketUrl(url : string, token : string) : string {
+		const sep = url.indexOf('?') >= 0 ? '&' : '?'
+		let full = url + sep + 'device-id=' + encodeParam(this.deviceId) + '&client-id=' + CLIENT_ID
+		if (token.length > 0) {
+			const bearer = token.startsWith('Bearer ') ? token : 'Bearer ' + token
+			full = full + '&authorization=' + encodeParam(bearer)
+		}
+		return full
+	}
+
+	private sendJson(json : string) {
+		const task = this.socket
+		if (task == null) return
+		task.send({ data: json, success: () => {}, fail: (_) => {} })
+	}
+
+	// 统一的「接通」入口：设 session_id → 发 listen start → 起心跳 → 通知上层。
+	// 正常服务端在 hello 里给 session_id；未绑定设备的服务端只在 stt/tts 里给，
+	// 两处都走这里，靠 notified 保证上层只会被通知一次。
+	private ensureConnected(sid : string) {
+		if (this.notified) return
+		this.sessionId = sid
+		this.sendJson('{"type":"listen","state":"start","mode":"auto","session_id":"' + sid + '"}')
+		this.startPing()
+		this.notified = true
+		this.callbacks.onConnected()
+	}
+
+	private sendHello() {
+		// 纯 PCM：上下行都是 16bit 小端裸流，服务端靠 format=pcm 切分支。
+		// 上行固定 16k：服务端 VAD(silero)/ASR 都按 16k 处理，且 PCM 上行不重采样。
+		// 下行采样率不看这里，服务端回显的才是准的（config.yaml 当前 24000）。
+		this.sendJson('{"type":"hello","device_id":"' + this.deviceId +
+			'","device_name":"xiaozhi-mobile","device_mac":"' + this.deviceId +
+			'","token":"","features":{"mcp":false,"emoji":false},"audio_params":{"format":"pcm","sample_rate":16000,"channels":1,"frame_duration":60}}')
+	}
+
+	// 容错外壳：单条消息解析失败不能让整条连接变成「以后再收到什么都不会处理」。
+	// 之前 hello 里一个 toInt() 就把整场通话钉死在「正在接通」，加这层兜底。
+	private handleMessage(data : any) {
+		try {
+			this.dispatchMessage(data)
+		} catch (e) {
+			// 绝对不能写 (e as Error).message：从 uts 插件里抛出来的是 Kotlin 异常，
+			// 不是 JS 的 Error，强转会再抛一次 ClassCastException，兜底本身变成新的崩溃源。
+			console.log('[ws] 消息处理异常（已跳过本条消息）')
+		}
+	}
+
+	private dispatchMessage(data : any) {
+		if (typeof data !== 'string') {
+			// 二进制就是音频帧：纯 PCM 模式下服务端下发裸 PCM，直接交给播放器
+			this.callbacks.onAudio(data as ArrayBuffer)
+			return
+		}
+		const text = data as string
+		const msg = JSON.parseObject(text)
+		if (msg == null) return
+		const type = msg.getString('type') ?? ''
+
+		// 设备未绑定时，服务端**不发 hello**，而是直接推 stt/tts 激活提示，
+		// session_id 藏在这些消息里。不在这里补一手，界面就永远停在「正在接通」。
+		if (this.sessionId.length === 0) {
+			const anySid = msg.getString('session_id') ?? ''
+			if (anySid.length > 0) {
+				this.ensureConnected(anySid)
+			}
+		}
+
+		if (type === 'hello') {
+			const sid = msg.getString('session_id') ?? ''
+			if (sid.length === 0) {
+				this.callbacks.onError('握手响应缺少 session_id')
+				return
+			}
+			// 先解析下行采样率再接通：ensureConnected 会同步回调 onConnected → startAudio，
+			// 那边要按这个值建 AudioTrack。裸 PCM 没有容器头，只能听服务端回显的。
+			// 单独 try 兜底：解析失败就沿用默认 24000，绝不能挡住接通。
+			// 教训：以前这里的诊断代码用过 number.toInt()，蒸汽模式编成 JS 后 Number 没有
+			// toInt()，hello 一进来就抛异常，session_id 没设上，界面卡在「正在接通」。
+			try {
+				const params = msg.getJSON('audio_params')
+				if (params != null) {
+					// 用 getNumber 不用 getInt：蒸汽模式编成 JS 后 UTSJSONObject.getInt
+					// 走不通（Number 强转 Int 抛异常），一抛就进 catch，协商永远失败。
+					const rate = params.getNumber('sample_rate') ?? 0
+					if (rate > 0) this.downlinkSampleRate = rate
+					const ch = params.getNumber('channels') ?? 0
+					if (ch > 0) this.downlinkChannels = ch
+					console.log('[ws] 协商音频 format=' + (params.getString('format') ?? '') +
+						' rate=' + this.downlinkSampleRate + ' ch=' + this.downlinkChannels)
+				}
+			} catch (e) {
+				console.log('[ws] 解析 audio_params 失败，沿用下行默认采样率')
+			}
+			this.ensureConnected(sid)
+			return
+		}
+
+		if (type === 'pong') {
+			this.lastPongAt = Date.now()
+			return
+		}
+
+		if (type === 'stt') {
+			const userText = msg.getString('text') ?? ''
+			if (userText.length > 0) {
+				this.callbacks.onUserText(userText)
+			}
+			return
+		}
+
+		if (type === 'llm') {
+			const reply = (msg.getString('text') ?? '').trim()
+			if (reply.length > 0) {
+				this.lastAssistantText = reply
+				this.callbacks.onAssistantText(reply)
+			}
+			return
+		}
+
+		if (type === 'tts') {
+			const state = msg.getString('state') ?? ''
+			if (state === 'start') {
+				this.callbacks.onSpeaking(true)
+			} else if (state === 'sentence_start') {
+				const sentence = (msg.getString('text') ?? '').trim()
+				if (sentence.length > 0 && sentence !== this.lastAssistantText) {
+					this.lastAssistantText = sentence
+					this.callbacks.onAssistantText(sentence)
+				}
+			} else if (state === 'stop') {
+				this.callbacks.onSpeaking(false)
+			}
+			return
+		}
+
+		if (type === 'error') {
+			const message = msg.getString('message') ?? msg.getString('code') ?? '语音服务返回错误'
+			this.callbacks.onError(message)
+		}
+		// mcp / iot / emotion 之类用不上，直接忽略
+	}
+
+	private startPing() {
+		this.stopPing()
+		this.lastPongAt = 0
+		this.pingTimer = setInterval(() => {
+			const task = this.socket
+			if (task == null || this.sessionId.length === 0) return
+			// 0 表示服务端没开心跳，此时不主动断，交给 onClose
+			if (this.lastPongAt > 0 && Date.now() - this.lastPongAt > PONG_TIMEOUT) {
+				this.heartbeatLost = true
+				// 同样不能传 code（原因见 disconnect）
+				try {
+					task.close({
+						success: () => {},
+						fail: (_) => {}
+					})
+				} catch (e) {
+					console.log('[ws] 心跳超时关闭异常（忽略）')
+				}
+				return
+			}
+			this.sendJson('{"type":"ping"}')
+		}, PING_INTERVAL)
+	}
+
+	private stopPing() {
+		if (this.pingTimer != 0) {
+			clearInterval(this.pingTimer)
+			this.pingTimer = 0
+		}
+	}
+}

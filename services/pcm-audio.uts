@@ -1,0 +1,218 @@
+// 实时 PCM 采集与播放（App-Android / App-iOS 双端）
+// 纯 PCM 链路上行下行采样率不同，必须分开看：
+//   上行：固定 16000Hz。服务端 VAD(silero) 和 ASR 都按 16k 处理，且 PCM 上行不重采样，
+//         发 24k 会被当成 16k 播成 1.5 倍速，识别直接崩。数字人范本也是 16k/960样本/帧。
+//   下行：由服务端 hello 回显决定（config.yaml 的 xiaozhi.audio_params.sample_rate，当前 24000）。
+//         裸 PCM 没有容器头，只能听服务端的，播放器按回显采样率建轨。
+//
+// 为什么原生代码不在这里：本项目开了蒸汽模式（vapor），页面和普通 .uts 文件都会被
+// uts2js 编译成 JS，只有 uni_modules 下 utssdk 里的代码才编译成原生（Android=Kotlin / iOS=Swift）。
+// 所以 AudioRecord/AudioTrack(Android) 与 AVAudioEngine(iOS) 被抽到了 xiaozhi-pcm-audio 插件里，
+// 这里只留一层薄壳：定时轮询插件、把帧回调给页面。两端接口完全一致，页面层无需改动。
+
+// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+import { pcmStartCapture, pcmRead, pcmStopCapture, pcmStartPlayer, pcmWrite, pcmStopPlayer, pcmRequestPermission, pcmHasPermission, pcmPeak, pcmSwitchToVoiceComm, pcmReopen, pcmDiagnostics, pcmPlayerDiag } from '@/uni_modules/xiaozhi-pcm-audio'
+// #endif
+
+// 上行采集：16kHz 单声道 16bit，60ms 一帧 = 16k * 2 * 0.06 = 1920 字节（960 样本）
+export const CAPTURE_SAMPLE_RATE = 16000
+export const FRAME_DURATION = 60
+export const CAPTURE_FRAME_BYTES = 1920
+// 下行默认采样率：hello 握手失败/未绑定设备时的兜底值，正常按服务端回显建轨
+export const PLAY_SAMPLE_RATE = 24000
+
+function delay(ms : number) : Promise<void> {
+	return new Promise<void>((resolve) => {
+		setTimeout(() => {
+			resolve()
+		}, ms)
+	})
+}
+
+// 麦克风权限：走插件的原生 UTSAndroid.requestSystemPermission，只弹系统授权框。
+// 上一版是借 uni.getRecorderManager().start() 来触发授权弹框，那个 MediaRecorder
+// 停不干净，会和紧接着创建的 AudioRecord 抢输入设备 —— 抢输的一方只能读到全 0 静音，
+// 现象就是「能连上、也能读到字节，但服务端一句都识别不出来」。
+// 插件只负责发请求，结果在这里轮询，避免原生线程回调 js。
+export async function requestMicPermission() : Promise<boolean> {
+	// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+	if (pcmHasPermission()) {
+		console.log('[mic] 已有录音权限')
+		return true
+	}
+	pcmRequestPermission()
+	// 系统弹框需要用户点一下，最多等 10 秒
+	let waited = 0
+	while (waited < 10000) {
+		await delay(200)
+		waited = waited + 200
+		if (pcmHasPermission()) {
+			console.log('[mic] 授权成功')
+			return true
+		}
+	}
+	console.log('[mic] 授权超时')
+	return false
+	// #endif
+	// #ifndef APP-ANDROID && APP-IOS && APP-HARMONY
+	return false
+	// #endif
+}
+
+export class PcmCapture {
+	private timer : number = 0
+	private onFrame : (pcm : ArrayBuffer) => void
+	// 启动失败原因：插件没打进基座时 AudioRecord 根本创不出来
+	lastError : string = ''
+
+	constructor(onFrame : (pcm : ArrayBuffer) => void) {
+		this.onFrame = onFrame
+	}
+
+	start() : boolean {
+		// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+		if (this.timer != 0) return true
+		const ok = pcmStartCapture(CAPTURE_SAMPLE_RATE, CAPTURE_FRAME_BYTES)
+		if (!ok) {
+			// 文案不能再叫 AudioRecord：这是三端共用的兜底，iOS 走的是 AVAudioEngine，
+			// 沿用安卓命名只会把排查方向带偏。
+			this.lastError = '麦克风采集器启动失败'
+			// 真正的原因在原生层。iOS 的 Swift print 走 stdout，App 内日志面板抓不到，
+			// 只有走 diagnostics 这条 UTS 通道才带得回来（Android 侧同样输出采集器自检）。
+			console.log('[mic] 采集启动失败：' + this.lastError + ' | ' + this.diagnostics())
+			return false
+		}
+		this.lastError = ''
+		// 20ms 轮询一次：插件那边是非阻塞读，没数据就立刻返回
+		this.timer = setInterval(() => {
+			this.pump()
+		}, 20)
+		return true
+		// #endif
+		// #ifndef APP-ANDROID && APP-IOS && APP-HARMONY
+		return false
+		// #endif
+	}
+
+	stop() {
+		if (this.timer != 0) {
+			clearInterval(this.timer)
+			this.timer = 0
+		}
+		// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+		pcmStopCapture()
+		// #endif
+	}
+
+	// 最近一帧的真实峰值：<20 基本就是数字静音，正常说话应该在几百以上
+	peak() : number {
+		// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+		return pcmPeak()
+		// #endif
+		// #ifndef APP-ANDROID && APP-IOS && APP-HARMONY
+		return 0
+		// #endif
+	}
+
+	// 采集器自检：排查「连上了但说话没反应」时打这一行，看 read 是不是真在出帧
+	diagnostics() : string {
+		// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+		return pcmDiagnostics()
+		// #endif
+		// #ifndef APP-ANDROID && APP-IOS && APP-HARMONY
+		return ''
+		// #endif
+	}
+
+	// 自愈：静音时换成通话采集源，返回是否切换成功
+	switchToVoiceComm() : boolean {
+		// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+		return pcmSwitchToVoiceComm()
+		// #endif
+		// #ifndef APP-ANDROID && APP-IOS && APP-HARMONY
+		return false
+		// #endif
+	}
+
+	// 更彻底的自愈：连 AudioRecord 实例一起重建。有些机型第一次 open 得到的是
+	// 「状态正常、read 正常返回、内容恒为 0」的哑录音器，只有 release 后重开才恢复。
+	// source 传 -1 表示沿用上次的源（1=MIC，7=通话源）
+	reopen(source : number) : boolean {
+		// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+		return pcmReopen(source)
+		// #endif
+		// #ifndef APP-ANDROID && APP-IOS && APP-HARMONY
+		return false
+		// #endif
+	}
+
+	private pump() {
+		// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+		const frame = pcmRead()
+		if (frame.byteLength <= 0) return
+		this.onFrame(frame)
+		// #endif
+	}
+}
+
+export class PcmPlayer {
+	private started : boolean = false
+	lastError : string = ''
+
+	// sampleRate / channels 必须和服务端 hello 回显严格一致，否则会变调或失真。
+	// 裸 PCM 没有容器头，播放器只能按回显值建轨。
+	start(sampleRate : number, channels : number) : boolean {
+		// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+		this.started = pcmStartPlayer(sampleRate, channels)
+		if (!this.started) {
+			this.lastError = '音频播放器启动失败'
+			// 失败原因在原生层。iOS 的 Swift print 走 stdout，App 内日志面板抓不到，
+			// 只有走 diagnostics 这条 UTS 通道才带得回来。
+			console.log('[play] 播放器启动失败：' + this.lastError + ' | ' + this.diagnostics())
+		}
+		return this.started
+		// #endif
+		// #ifndef APP-ANDROID && APP-IOS && APP-HARMONY
+		return false
+		// #endif
+	}
+
+	// 换采样率/声道数重建 AudioTrack。
+	// 服务端下行采样率由 config.yaml 决定，若和建轨时的默认值不同，收到第一帧后重建一次。
+	restart(sampleRate : number, channels : number) : boolean {
+		// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+		if (this.started) pcmStopPlayer()
+		this.started = pcmStartPlayer(sampleRate, channels)
+		if (!this.started) this.lastError = '音频播放器重建失败'
+		return this.started
+		// #endif
+		// #ifndef APP-ANDROID && APP-IOS && APP-HARMONY
+		return false
+		// #endif
+	}
+
+	// 服务端下行的裸 PCM 直接往 AudioTrack 里塞，非阻塞写，塞不下就丢（宁可丢也不要卡 UI）
+	write(pcm : ArrayBuffer) {
+		// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+		if (!this.started) return
+		pcmWrite(pcm)
+		// #endif
+	}
+
+	// 播放器自检：有字幕没声音时打这一行
+	diagnostics() : string {
+		// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+		return pcmPlayerDiag()
+		// #endif
+		// #ifndef APP-ANDROID && APP-IOS && APP-HARMONY
+		return ''
+		// #endif
+	}
+
+	stop() {
+		// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+		if (this.started) pcmStopPlayer()
+		// #endif
+		this.started = false
+	}
+}

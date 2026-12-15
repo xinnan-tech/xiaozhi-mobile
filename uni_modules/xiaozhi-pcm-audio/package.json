@@ -1,0 +1,58 @@
+{
+	"id": "xiaozhi-pcm-audio",
+	"displayName": "PCM 实时音频",
+	"version": "1.0.0",
+	"description": "Android(AudioRecord/AudioTrack)、iOS(AVAudioEngine)、HarmonyOS(AudioCapturer/AudioRenderer) 原生实时 PCM 采集与播放，供小智语音通话使用",
+	"keywords": [
+		"pcm",
+		"audio",
+		"record",
+		"playback"
+	],
+	"repository": "",
+	"engines": {
+		"HBuilderX": "^4.0.0"
+	},
+	"dcloudext": {
+		"type": "uts",
+		"sale": {
+			"regular": {
+				"price": "0.00"
+			},
+			"sourcecode": {
+				"price": "0.00"
+			}
+		},
+		"contact": {},
+		"declaration": {
+			"ads": "",
+			"data": "",
+			"permissions": ""
+		},
+		"npmurl": ""
+	},
+	"uni_modules": {
+		"dependencies": [],
+		"encrypt": [],
+		"platforms": {
+			"cloud": {
+				"tcb": "-",
+				"aliyun": "-",
+				"alipay": "-"
+			},
+			"client": {
+				"uni-app-x": {
+					"app": {
+						"android": "y",
+						"ios": "y",
+						"harmony": "y"
+					},
+					"web": {
+						"safari": "-",
+						"chrome": "-"
+					}
+				}
+			}
+		}
+	}
+}

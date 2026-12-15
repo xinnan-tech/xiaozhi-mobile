@@ -1,0 +1,511 @@
+/**
+ * xiaozhi-pcm-audio — 鸿蒙原生 PCM 采集与播放（纯 UTS，真机方案）
+ *
+ * 实现参考 hydro-pad-agent/uni_modules/audio-capturer + audio-renderer，
+ * 那套在鸿蒙真机上跑通了语音。这里对齐它的关键写法：
+ *   - 纯 UTS 直接 import @kit.AudioKit，不走 .ets 混编（避免混编编译风险）
+ *   - getContext() 取 UIAbilityContext，不用 UTSHarmony 包装
+ *   - createAudioCapturer / createAudioRenderer 用 callback 形式
+ *   - state 用 .valueOf() 读，回调返回 AudioDataCallbackResult.VALID
+ *
+ * 上层接口与 Android/iOS 完全一致：页面仍用 setInterval 轮询 pcmRead，
+ * 播放用 pcmWrite 灌帧。异步的 AudioKit 在这里被「回调攒缓冲 + 同步取」消化掉，
+ * call.uvue 一行都不用改。
+ *
+ * 音频链路：
+ *   上行：AudioCapturer(SOURCE_TYPE_VOICE_COMMUNICATION) on('readData')
+ *         -> slice 复制 -> 攒够 frameBytes -> pcmRead -> JS -> WS 裸 PCM
+ *   下行：JS pcmWrite -> 队列 -> AudioRenderer on('writeData') -> 扬声器
+ */
+
+import { audio } from '@kit.AudioKit'
+import { abilityAccessCtrl, common } from '@kit.AbilityKit'
+import { BusinessError } from '@kit.BasicServicesKit'
+import {
+  PcmStartCapture, PcmRead, PcmStopCapture, PcmStartPlayer, PcmWrite,
+  PcmStopPlayer, PcmDiagnostics, PcmPeak, PcmPlayerDiag,
+  PcmSwitchToVoiceComm, PcmReopen, PcmHasPermission, PcmRequestPermission
+} from '../interface.uts'
+
+const TAG: string = 'pcm-harmony'
+
+// 采集源：优先通话源（带 AEC），不支持时回退 MIC
+const SOURCE_MIC: number = 0          // audio.SourceType.SOURCE_TYPE_MIC
+const SOURCE_VOICE_COMM: number = 2   // audio.SourceType.SOURCE_TYPE_VOICE_COMMUNICATION
+
+// ---- 采集状态 ----
+let capturer: audio.AudioCapturer | null = null
+let captureRequested: boolean = false
+let capChunks: Array<ArrayBuffer> = []   // readData 回调攒下的裸数据块
+let capHeadOffset: number = 0            // 头块已消费偏移
+let capBytes: number = 0                 // 当前缓冲总字节
+let frameSize: number = 0
+let capRate: number = 16000
+let capSource: number = SOURCE_VOICE_COMM
+let readCalls: number = 0
+let readBytes: number = 0
+let lastRead: number = 0
+let peak: number = 0
+let nonZeroBytes: number = 0
+let lastHex: string = ''
+let capError: string = ''
+const HEX: string = '0123456789abcdef'
+
+// ---- 播放状态 ----
+let renderer: audio.AudioRenderer | null = null
+let playRequested: boolean = false
+let playChunks: Array<ArrayBuffer> = []
+let playHeadOffset: number = 0
+let playBytes: number = 0
+let playRate: number = 24000
+let playChannels: number = 1
+let playWrote: number = 0
+let playUnderrun: number = 0
+let playError: string = ''
+
+// ---- 采样率/声道强转（对齐参考项目：number as 枚举）----
+
+function toSampleRate(rate : number) : audio.AudioSamplingRate {
+  if (rate === 8000) return 8000 as audio.AudioSamplingRate
+  if (rate === 24000) return 24000 as audio.AudioSamplingRate
+  if (rate === 32000) return 32000 as audio.AudioSamplingRate
+  if (rate === 48000) return 48000 as audio.AudioSamplingRate
+  return 16000 as audio.AudioSamplingRate
+}
+
+function toSource(src : number) : audio.SourceType {
+  if (src === SOURCE_MIC) return audio.SourceType.SOURCE_TYPE_MIC
+  return audio.SourceType.SOURCE_TYPE_VOICE_COMMUNICATION
+}
+
+// ---- 权限 ----
+
+export const pcmHasPermission : PcmHasPermission = function () : boolean {
+  try {
+    const context = getContext() as common.UIAbilityContext
+    const atManager = abilityAccessCtrl.createAtManager()
+    const tokenId = context.applicationInfo.accessTokenId
+    const status = atManager.checkAccessTokenSync(tokenId, 'ohos.permission.MICROPHONE')
+    return status === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED
+  } catch (e) {
+    return false
+  }
+}
+
+export const pcmRequestPermission : PcmRequestPermission = function () : void {
+  try {
+    const context = getContext() as common.UIAbilityContext
+    const atManager = abilityAccessCtrl.createAtManager()
+    // callback 形式，对齐参考项目（字面量数组，不引入 Permissions 类型）；
+    // 不等待结果，JS 侧轮询 pcmHasPermission
+    atManager.requestPermissionsFromUser(context, ['ohos.permission.MICROPHONE'], (err : BusinessError, data) => {
+      if (err) {
+        console.error(TAG + ' 麦克风授权失败 code=' + err.code)
+      } else {
+        console.info(TAG + ' 麦克风授权请求完成')
+      }
+    })
+  } catch (e) {
+    console.error(TAG + ' 请求麦克风权限异常')
+  }
+}
+
+// ---- 采集 ----
+
+function resetCaptureStats() : void {
+  capChunks = []
+  capHeadOffset = 0
+  capBytes = 0
+  readCalls = 0
+  readBytes = 0
+  lastRead = 0
+  peak = 0
+  nonZeroBytes = 0
+  lastHex = ''
+}
+
+// 按 16bit 小端还原有符号样本算峰值（静音≈0，说话>500）
+function computePeak(data : Uint8Array) : void {
+  let p : number = 0
+  let nz : number = 0
+  let i : number = 0
+  while (i + 1 < data.length) {
+    const lo = data[i]
+    const hi = data[i + 1]
+    if (lo == null || hi == null) break
+    if (lo !== 0) nz++
+    if (hi !== 0) nz++
+    let sample = hi * 256 + lo
+    if (sample >= 32768) sample = sample - 65536
+    const abs = sample < 0 ? -sample : sample
+    if (abs > p) p = abs
+    i = i + 2
+  }
+  peak = p
+  nonZeroBytes = nz
+  let hex : string = ''
+  i = 0
+  while (i < 16 && i < data.length) {
+    const v = data[i]
+    if (v == null) break
+    hex = hex + HEX.charAt(Math.floor(v / 16)) + HEX.charAt(v % 16)
+    i++
+  }
+  lastHex = hex
+}
+
+// readData 回调：buffer 在回调返回后会被系统复用，必须 slice 复制一份再攒。
+function onReadData(buffer : ArrayBuffer) : void {
+  const len = buffer.byteLength
+  readCalls++
+  lastRead = len
+  if (len <= 0) return
+  const copy = buffer.slice(0)
+  capChunks.push(copy)
+  capBytes = capBytes + copy.byteLength
+  readBytes = readBytes + len
+  computePeak(new Uint8Array(copy))
+  // 缓存上限约 1 秒，防止 JS 停止轮询时无限积压
+  const maxBytes = capRate * 2
+  while (capBytes > maxBytes && capChunks.length > 0) {
+    const dropped = capChunks[0]
+    if (dropped == null) break
+    if (capHeadOffset >= dropped.byteLength) {
+      capChunks.shift()
+      capHeadOffset = 0
+    } else {
+      const keep = dropped.slice(capHeadOffset)
+      capBytes = capBytes - capHeadOffset
+      capChunks[0] = keep
+      capHeadOffset = 0
+      break
+    }
+    capBytes = capBytes - dropped.byteLength
+  }
+}
+
+// 异步创建采集器；失败时回退 MIC 源再试一次。
+function createCapturer(rate : number, source : number) : void {
+  const streamInfo : audio.AudioStreamInfo = {
+    samplingRate: toSampleRate(rate),
+    channels: audio.AudioChannel.CHANNEL_1,
+    sampleFormat: audio.AudioSampleFormat.SAMPLE_FORMAT_S16LE,
+    encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW
+  }
+  const capturerInfo : audio.AudioCapturerInfo = {
+    source: toSource(source),
+    capturerFlags: 0
+  }
+  const options : audio.AudioCapturerOptions = {
+    streamInfo: streamInfo,
+    capturerInfo: capturerInfo
+  }
+  try {
+    audio.createAudioCapturer(options, (err : BusinessError, c : audio.AudioCapturer | undefined) => {
+      if (err || c === undefined) {
+        const code = err ? err.code : -1
+        if (source !== SOURCE_MIC && captureRequested) {
+          console.warn(TAG + ' 通话源创建失败，回退 MIC code=' + code)
+          createCapturer(rate, SOURCE_MIC)
+        } else {
+          capError = 'create=' + code
+          console.error(TAG + ' 采集创建失败 ' + code)
+        }
+        return
+      }
+      if (!captureRequested) {
+        c.release()
+        return
+      }
+      capturer = c
+      capSource = source
+      capError = ''
+      resetCaptureStats()
+      c.on('readData', (buf : ArrayBuffer) => {
+        onReadData(buf)
+      })
+      c.start((startErr : BusinessError) => {
+        if (startErr) {
+          capError = 'start=' + startErr.code
+          console.error(TAG + ' 采集 start 失败 ' + startErr.code)
+        } else {
+          console.info(TAG + ' 采集已启动 rate=' + rate + ' source=' + source)
+        }
+      })
+    })
+  } catch (e) {
+    capError = 'createThrow'
+    console.error(TAG + ' 采集创建抛异常')
+  }
+}
+
+export const pcmStartCapture : PcmStartCapture = function (sampleRate : number, frameBytes : number) : boolean {
+  if (capturer !== null) return true
+  if (frameBytes <= 0) return false
+  captureRequested = true
+  frameSize = frameBytes
+  capRate = sampleRate
+  capSource = SOURCE_VOICE_COMM
+  capError = ''
+  createCapturer(sampleRate, SOURCE_VOICE_COMM)
+  return true
+}
+
+// 同步读一帧：攒够 frameBytes 才返回，否则返回空 ArrayBuffer
+export const pcmRead : PcmRead = function () : ArrayBuffer {
+  const need = frameSize
+  if (need <= 0 || capBytes < need) return new ArrayBuffer(0)
+  const out = new Uint8Array(need)
+  let filled = 0
+  while (filled < need && capChunks.length > 0) {
+    const head = capChunks[0]
+    if (head == null) break
+    const chunk = new Uint8Array(head)
+    const avail = chunk.byteLength - capHeadOffset
+    const take = Math.min(avail, need - filled)
+    for (let i = 0; i < take; i++) {
+      const b = chunk[capHeadOffset + i]
+      out[filled + i] = b == null ? 0 : b
+    }
+    filled = filled + take
+    capHeadOffset = capHeadOffset + take
+    capBytes = capBytes - take
+    if (capHeadOffset >= chunk.byteLength) {
+      capChunks.shift()
+      capHeadOffset = 0
+    }
+  }
+  // 显式构造 ArrayBuffer 返回，规避 Uint8Array.buffer 被推断成 ArrayBufferLike 的类型问题
+  const result = new ArrayBuffer(need)
+  new Uint8Array(result).set(out)
+  return result
+}
+
+export const pcmPeak : PcmPeak = function () : number {
+  return peak
+}
+
+function closeCapturerOnly() : void {
+  const c = capturer
+  capturer = null
+  captureRequested = false
+  resetCaptureStats()
+  if (c === null) return
+  try {
+    c.off('readData')
+  } catch (e) {
+  }
+  try {
+    c.stop((e : BusinessError) => {
+      c.release()
+    })
+  } catch (e) {
+    try { c.release() } catch (e2) {}
+  }
+}
+
+export const pcmStopCapture : PcmStopCapture = function () : void {
+  captureRequested = false
+  frameSize = 0
+  capSource = SOURCE_VOICE_COMM
+  closeCapturerOnly()
+}
+
+// 原地切到通话源（带 AEC）：先关后开
+export const pcmSwitchToVoiceComm : PcmSwitchToVoiceComm = function () : boolean {
+  if (frameSize <= 0) return false
+  const rate = capRate
+  closeCapturerOnly()
+  captureRequested = true
+  createCapturer(rate, SOURCE_VOICE_COMM)
+  return true
+}
+
+// 重建采集器。source: -1 沿用 / 0=MIC / 7=通话源
+export const pcmReopen : PcmReopen = function (source : number) : boolean {
+  if (frameSize <= 0) return false
+  const rate = capRate
+  const want = source === SOURCE_MIC ? SOURCE_MIC
+    : (source === 7 ? SOURCE_VOICE_COMM : capSource)
+  closeCapturerOnly()
+  captureRequested = true
+  createCapturer(rate, want)
+  return true
+}
+
+export const pcmDiagnostics : PcmDiagnostics = function () : string {
+  let state = -1
+  const c = capturer
+  if (c !== null) {
+    const st = c.state.valueOf()
+    if (st === audio.AudioState.STATE_RUNNING) state = 3
+    else if (st === audio.AudioState.STATE_PREPARED) state = 2
+    else if (st === audio.AudioState.STATE_STOPPED) state = 1
+    else if (st === audio.AudioState.STATE_PAUSED) state = 4
+    else if (st === audio.AudioState.STATE_RELEASED) state = 0
+  }
+  return 'state=' + state + ' source=' + capSource + ' mute=-1 amode=-1' +
+    ' frame=' + frameSize + ' calls=' + readCalls +
+    ' zeros=0 bytes=' + readBytes + ' last=' + lastRead +
+    ' peak=' + peak + ' nz=' + nonZeroBytes +
+    ' head=' + lastHex +
+    (capError.length > 0 ? (' err=' + capError) : '')
+}
+
+// ---- 播放 ----
+
+// writeData 回调：数据不足补静音并返回 VALID，避免实时流下 underrun 停滞
+function onWriteData(buffer : ArrayBuffer) : number {
+  const out = new Uint8Array(buffer)
+  let filled = 0
+  while (filled < out.length && playChunks.length > 0) {
+    const head = playChunks[0]
+    if (head == null) break
+    const chunk = new Uint8Array(head)
+    const avail = chunk.byteLength - playHeadOffset
+    const n = Math.min(avail, out.length - filled)
+    for (let i = 0; i < n; i++) {
+      const b = chunk[playHeadOffset + i]
+      out[filled + i] = b == null ? 0 : b
+    }
+    filled = filled + n
+    playHeadOffset = playHeadOffset + n
+    playBytes = playBytes - n
+    playWrote = playWrote + n
+    if (playHeadOffset >= chunk.byteLength) {
+      playChunks.shift()
+      playHeadOffset = 0
+    }
+  }
+  if (filled < out.length) {
+    for (let i = filled; i < out.length; i++) {
+      out[i] = 0
+    }
+    playUnderrun++
+  }
+  return audio.AudioDataCallbackResult.VALID as number
+}
+
+export const pcmStartPlayer : PcmStartPlayer = function (sampleRate : number, channels : number) : boolean {
+  if (renderer !== null) return true
+  playRequested = true
+  playError = ''
+  playRate = sampleRate
+  playChannels = channels === 2 ? 2 : 1
+  playChunks = []
+  playHeadOffset = 0
+  playBytes = 0
+  playWrote = 0
+  playUnderrun = 0
+
+  const streamInfo : audio.AudioStreamInfo = {
+    samplingRate: toSampleRate(sampleRate),
+    channels: playChannels === 2 ? audio.AudioChannel.CHANNEL_2 : audio.AudioChannel.CHANNEL_1,
+    sampleFormat: audio.AudioSampleFormat.SAMPLE_FORMAT_S16LE,
+    encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW
+  }
+  const rendererInfo : audio.AudioRendererInfo = {
+    usage: audio.StreamUsage.STREAM_USAGE_VOICE_COMMUNICATION,
+    rendererFlags: 0
+  }
+  const options : audio.AudioRendererOptions = {
+    streamInfo: streamInfo,
+    rendererInfo: rendererInfo
+  }
+  try {
+    audio.createAudioRenderer(options, (err : BusinessError, r : audio.AudioRenderer | undefined) => {
+      if (err || r === undefined) {
+        const code = err ? err.code : -1
+        playError = 'create=' + code
+        console.error(TAG + ' 播放创建失败 ' + code)
+        return
+      }
+      if (!playRequested) {
+        r.release()
+        return
+      }
+      renderer = r
+      r.on('writeData', (buf : ArrayBuffer) : number => {
+        return onWriteData(buf)
+      })
+      r.start((startErr : BusinessError) => {
+        if (startErr) {
+          playError = 'start=' + startErr.code
+          console.error(TAG + ' 播放 start 失败 ' + startErr.code)
+        } else {
+          console.info(TAG + ' 播放已启动 rate=' + sampleRate + ' ch=' + playChannels)
+        }
+      })
+    })
+  } catch (e) {
+    playError = 'createThrow'
+    console.error(TAG + ' 播放创建抛异常')
+  }
+  return true
+}
+
+// 同步写：复制一份入队，避免 JS 侧 ArrayBuffer 复用后数据错乱
+export const pcmWrite : PcmWrite = function (pcm : ArrayBuffer) : void {
+  if (renderer === null) return
+  const len = pcm.byteLength
+  if (len <= 0) return
+  const data = pcm.slice(0)
+  playChunks.push(data)
+  playBytes = playBytes + data.byteLength
+  // 队列上限约 2 秒，超了丢最旧
+  const maxBytes = playRate * 2 * (playChannels === 2 ? 2 : 1)
+  while (playBytes > maxBytes && playChunks.length > 0) {
+    const dropped = playChunks[0]
+    playChunks.shift()
+    if (dropped != null) {
+      playBytes = playBytes - dropped.byteLength
+    }
+  }
+}
+
+export const pcmStopPlayer : PcmStopPlayer = function () : void {
+  playRequested = false
+  const r = renderer
+  renderer = null
+  playChunks = []
+  playHeadOffset = 0
+  playBytes = 0
+  if (r === null) return
+  try {
+    r.off('writeData')
+  } catch (e) {
+  }
+  try {
+    r.stop((e : BusinessError) => {
+      try { r.flush() } catch (e2) {}
+      r.release()
+    })
+  } catch (e) {
+    try { r.release() } catch (e2) {}
+  }
+}
+
+export const pcmPlayerDiag : PcmPlayerDiag = function () : string {
+  let state = -1
+  let play = -1
+  const r = renderer
+  if (r !== null) {
+    const st = r.state.valueOf()
+    if (st === audio.AudioState.STATE_RUNNING) {
+      state = 3
+      play = 3
+    } else if (st === audio.AudioState.STATE_PREPARED) {
+      state = 2
+    } else if (st === audio.AudioState.STATE_STOPPED) {
+      state = 1
+    } else if (st === audio.AudioState.STATE_PAUSED) {
+      state = 4
+    } else if (st === audio.AudioState.STATE_RELEASED) {
+      state = 0
+    }
+  }
+  return 'state=' + state + ' play=' + play + ' rate=' + playRate +
+    ' ch=' + playChannels + ' wrote=' + playWrote +
+    'B fail=0 underrun=' + playUnderrun +
+    (playError.length > 0 ? (' failMsg=' + playError) : '')
+}

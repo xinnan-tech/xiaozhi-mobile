@@ -1,0 +1,1372 @@
+<template>
+	<view class="voice-container">
+		<view class="status-bar"></view>
+		<view class="content">
+			<view class="carousel">
+				<swiper class="carousel-swiper" :current="currentIndex" :duration="320" @change="onSwiperChange">
+					<swiper-item v-for="(teacher, index) in teachers" :key="teacher.name" class="slide-item">
+						<view class="slide-card" :class="getSlideClass(index)">
+							<view style="padding: 0 20px; height: 100%;">
+								<image class="voice-image" :src="toDisplaySrc(teacher.image)" mode="aspectFill"></image>
+							</view>
+							<view class="image-top-shadow"></view>
+							<view class="image-bottom-shadow"></view>
+							<text class="teacher-name">{{ teacher.name }}</text>
+						</view>
+					</swiper-item>
+					<swiper-item class="slide-item manager-slide">
+						<view class="manager-shell">
+							<view class="manager-header">
+								<view class="manager-heading">
+									<text class="manager-title">系统管理</text>
+									<text class="manager-count">共{{ teachers.length }}个角色</text>
+								</view>
+								<view class="done-button" @tap="finishManager">
+									<text class="done-label">完成</text>
+								</view>
+							</view>
+							<view class="add-teacher-entry" @tap="openRoleDrawer">
+								<text class="add-teacher-plus">+</text>
+								<text class="add-teacher-label">添加角色</text>
+							</view>
+							<scroll-view :bounces="true" :android-overscroll="true" :show-scrollbar="false" class="teacher-list" direction="vertical">
+								<view v-for="(teacher, index) in teachers" :key="teacher.name" class="teacher-row">
+									<image class="teacher-avatar" :src="toDisplaySrc(teacher.image)" mode="aspectFill"></image>
+									<view class="teacher-details">
+										<text class="teacher-row-name">{{ teacher.name }}</text>
+										<text class="teacher-address">{{ teacher.mac }}</text>
+										<text class="teacher-address teacher-url">{{ teacher.address }}</text>
+									</view>
+									<view class="teacher-actions">
+										<view class="teacher-action edit-action" @tap="editTeacher(index)">
+											<image class="action-icon action-icon-edit" src="/static/icons/edit.png"
+												mode="aspectFit"></image>
+										</view>
+										<view class="teacher-action delete-action" @tap="deleteTeacher(index)">
+											<image class="action-icon action-icon-delete" src="/static/icons/delete.png"
+												mode="aspectFit"></image>
+										</view>
+									</view>
+								</view>
+							</scroll-view>
+							<view class="restore-entry" @tap="askRestore">
+								<text class="restore-label">恢复示例数据</text>
+							</view>
+						</view>
+					</swiper-item>
+				</swiper>
+				<view v-if="currentIndex < teachers.length" class="call-btn-wrap">
+					<view class="pulse-ring pulse-ring-1"></view>
+					<view class="pulse-ring pulse-ring-2"></view>
+					<view class="call-icon-btn" @click="clickCallBtn">
+						<image class="call-icon" src="/static/icons/call.png" mode="aspectFit"></image>
+					</view>
+				</view>
+			</view>
+			<view v-if="currentIndex < teachers.length" class="carousel-dots">
+				<view v-for="(teacher, index) in teachers" :key="teacher.name" class="carousel-dot-hit"
+					@tap="selectTeacher(index)">
+					<view class="carousel-dot" :class="{ 'carousel-dot-active': currentIndex === index }"></view>
+				</view>
+				<view class="carousel-dot-hit" @tap="selectTeacher(teachers.length)">
+					<view class="carousel-dot" :class="{ 'carousel-dot-active': currentIndex === teachers.length }"></view>
+				</view>
+			</view>
+		</view>
+		<view v-if="showRoleDrawer" class="drawer-overlay" @tap="closeRoleDrawer"></view>
+		<view class="role-drawer" :class="{ 'role-drawer-open': roleDrawerOpen }" @tap.stop>
+			<view class="drawer-header">
+				<text class="drawer-cancel" @tap="closeRoleDrawer">取消</text>
+				<text class="drawer-title">{{ editingIndex >= 0 ? '编辑角色' : '新建角色' }}</text>
+				<view class="drawer-header-spacer"></view>
+			</view>
+			<scroll-view class="drawer-form" direction="vertical">
+				<view class="form-field avatar-field">
+					<text class="form-label">角色形象</text>
+					<scroll-view class="avatar-scroll" direction="horizontal" :bounces="true" :android-overscroll="true"
+						:show-scrollbar="false" :scroll-with-animation="avatarScrollAnimated"
+						:scroll-left="avatarScrollLeft" @scrollend="onAvatarScrollEnd"
+						ref="avatarScrollRef">
+						<view v-for="(avatar, index) in avatarOptions" :key="index" class="avatar-option"
+							:class="{ 'avatar-option-selected': selectedAvatarIndex === index }"
+							@tap="selectedAvatarIndex = index">
+							<image class="avatar-image" :src="toDisplaySrc(avatar)" mode="aspectFill"></image>
+							<view v-if="selectedAvatarIndex === index" class="avatar-check">
+								<text class="avatar-check-icon">✓</text>
+							</view>
+						</view>
+						<view class="avatar-option avatar-upload" @tap="chooseAvatar">
+							<view class="avatar-upload-icon">
+								<text class="avatar-upload-plus">+</text>
+							</view>
+							<text class="avatar-upload-label">上传</text>
+						</view>
+					</scroll-view>
+					<text class="form-hint avatar-hint">建议竖版图，比例 4:5 或 3:4，至少 600×800，最大 2MB</text>
+				</view>
+				<view class="form-field name-field">
+					<text class="form-label">角色名称</text>
+					<view class="input-wrap">
+						<input class="form-input form-input-clearable"
+							:class="{ 'form-input-error': nameError.length > 0 }" v-model="roleName"
+							placeholder="例如：Amy" placeholder-class="form-placeholder" />
+						<view v-if="roleName.length > 0" class="input-clear" @tap="clearRoleName">
+							<text class="input-clear-icon">×</text>
+						</view>
+					</view>
+					<text v-if="nameError.length > 0" class="field-error">{{ nameError }}</text>
+				</view>
+				<view class="form-field ota-field">
+					<view class="field-label-row">
+						<text class="form-label-inline">OTA 地址</text>
+					</view>
+					<view class="input-wrap">
+						<input class="form-input form-input-clearable"
+							:class="{ 'form-input-error': addressError.length > 0 }" v-model="roleAddress"
+							placeholder="http://127.0.0.1:8002/xiaozhi/ota/"
+							placeholder-class="form-placeholder" />
+						<view v-if="roleAddress.length > 0" class="input-clear" @tap="clearRoleAddress">
+							<text class="input-clear-icon">×</text>
+						</view>
+					</view>
+					<text v-if="addressError.length > 0" class="field-error">{{ addressError }}</text>
+					<text class="form-hint">小智服务的 OTA 接口地址，需以 /xiaozhi/ota/ 结尾</text>
+				</view>
+				<view class="save-role-button" @tap="saveRole">
+					<text class="save-role-label">{{ editingIndex >= 0 ? '保存修改' : '保存角色' }}</text>
+				</view>
+			</scroll-view>
+		</view>
+		<confirm-dialog :visible="dialogVisible" :title="dialogTitle" :message="dialogMessage"
+			:confirm-text="dialogConfirmText" :cancel-text="dialogCancelText" :danger="dialogDanger"
+			@confirm="onDialogConfirm" @cancel="onDialogCancel" />
+	</view>
+</template>
+
+<script lang="ts" setup>
+	type Teacher = {
+		name : string
+		image : string
+		mac : string
+		address : string
+	}
+
+	// 传给通话页的角色信息：mac 当 device-id，address 当 OTA 地址
+	type CallTarget = {
+		name : string
+		image : string
+		mac : string
+		address : string
+	}
+
+	const STORAGE_TEACHERS = 'xiaozhi_teachers_v1'
+	const STORAGE_AVATARS = 'xiaozhi_avatars_v1'
+	const CALL_TARGET_KEY = 'xiaozhi_call_target'
+	const DEFAULT_AVATARS : string[] = ['/static/amy-v4.jpg', '/static/leo-v2.jpg', '/static/mia-v3.jpg', '/static/bobo-v7.jpg']
+	// 新角色不再预填 OTA 地址：默认留空，由用户到设置页填写。
+	// 拨号时遇到空地址会拦截并引导去设置，不会再偷偷连测试服务器。
+
+	// 示例角色只在这里定义一份，「恢复示例数据」时复用。
+	// 地址留空，四个角色靠各自的 MAC 区分成不同设备。
+	function buildDefaultTeachers() : Teacher[] {
+		return [
+			{ name: 'Amy', image: '/static/amy-v4.jpg', mac: '7C:DF:A1:8E:20:11', address: '' },
+			{ name: 'Leo', image: '/static/leo-v2.jpg', mac: '30:AE:A4:1B:5C:92', address: '' },
+			{ name: 'Mia', image: '/static/mia-v3.jpg', mac: '48:3F:DA:6D:07:E5', address: '' },
+			{ name: 'Bobo', image: '/static/bobo-v7.jpg', mac: 'B4:E6:2D:90:4A:3F', address: '' }
+		]
+	}
+
+	const teachers = ref<Teacher[]>(buildDefaultTeachers())
+	const avatarOptions = ref<string[]>(DEFAULT_AVATARS.slice(0))
+	const currentIndex = ref(0)
+	const lastTeacherIndex = ref(0)
+	const showRoleDrawer = ref(false)
+	const roleDrawerOpen = ref(false)
+	const selectedAvatarIndex = ref(0)
+	// -1 表示新建，>= 0 表示正在编辑第几个角色
+	const editingIndex = ref(-1)
+	const roleName = ref('')
+	const roleAddress = ref('')
+	const roleMac = ref('')
+	// 字段级错误提示，空串表示该字段没有错误
+	const nameError = ref('')
+	const addressError = ref('')
+
+	// 用户一改动某个字段，就清掉它自己的错误，不用等下次提交
+	watch(roleName, () => {
+		if (nameError.value.length > 0) nameError.value = ''
+	})
+	watch(roleAddress, () => {
+		if (addressError.value.length > 0) addressError.value = ''
+	})
+
+	// 公共确认弹窗：内容由这几个状态驱动，具体动作靠 dialogAction 区分
+	const dialogVisible = ref(false)
+	const dialogTitle = ref('')
+	const dialogMessage = ref('')
+	const dialogConfirmText = ref('确定')
+	const dialogCancelText = ref('取消')
+	const dialogDanger = ref(false)
+	// 'restore' | 'delete' | 'avatar' | 'ota-setting'，确认时按这个分派
+	const dialogAction = ref('')
+	const dialogTargetIndex = ref(-1)
+	const dialogAvatarPath = ref('')
+
+	// 角色形象横向滚动的当前位置（只在滚动停止时同步，避免每帧回写触发抖动）
+	const avatarScrollLeft = ref(0)
+	const avatarScrollRef = ref<UniScrollViewElement | null>(null)
+	// 是否用动画滚动：新建时瞬移归零，编辑时平滑滚到选中项
+	const avatarScrollAnimated = ref(false)
+
+	// 每个头像占的横向步长：宽 78 + 间距 7，改 .avatar-option 尺寸时要同步这里
+	const AVATAR_ITEM_STEP = 85
+	// 上传头像的体积上限：2MB（系统相册压缩后一般 300KB~1.5MB，够用且不至于拒绝正常照片）
+	const MAX_AVATAR_SIZE = 2 * 1024 * 1024
+
+	function onAvatarScrollEnd(event : { detail : { scrollLeft : number } }) {
+		avatarScrollLeft.value = event.detail.scrollLeft
+	}
+
+	// 打开新建抽屉时把形象列表拉回最左边（瞬移，不带动画）
+	function resetAvatarScroll() {
+		avatarScrollAnimated.value = false
+		// scroll-left 只有在值发生变化时才生效，所以先对齐数据再置 0
+		avatarScrollLeft.value = 0
+		const element = avatarScrollRef.value
+		if (element != null) {
+			try {
+				element.scrollLeft = 0
+			} catch (e) {
+				// 低版本 Vapor 可能不支持直接改属性，上面的 scroll-left 绑定是主路径
+			}
+		}
+	}
+
+	// 编辑时平滑滚到当前选中的头像
+	function scrollToAvatar(index : number) {
+		if (index <= 0) {
+			avatarScrollAnimated.value = false
+			avatarScrollLeft.value = 0
+			return
+		}
+		// 先切动画开关，下一帧再改位置，避免两个属性同帧下发时动画开关还没生效
+		avatarScrollAnimated.value = true
+		setTimeout(() => {
+			avatarScrollLeft.value = index * AVATAR_ITEM_STEP
+		}, 16)
+	}
+
+	// 随机 MAC：OUI 取自乐鑫（ESP32）真实厂商前缀，与默认数据风格一致
+	const MAC_OUIS : string[] = ['7C:DF:A1', '30:AE:A4', '48:3F:DA', 'B4:E6:2D', '24:0A:C4', '84:CC:A8', 'A0:20:A6', '08:3A:F2']
+	const HEX_CHARS : string[] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
+
+	function randomByte() : string {
+		const value = Math.floor(Math.random() * 256)
+		const high = Math.floor(value / 16)
+		const low = value % 16
+		return HEX_CHARS[high] + HEX_CHARS[low]
+	}
+
+	function generateMac() : string {
+		let mac = ''
+		let attempts = 0
+		do {
+			const oui = MAC_OUIS[Math.floor(Math.random() * MAC_OUIS.length)]
+			mac = oui + ':' + randomByte() + ':' + randomByte() + ':' + randomByte()
+			attempts++
+		} while (attempts < 20 && teachers.value.some((teacher) => teacher.mac === mac))
+		return mac
+	}
+
+	function onSwiperChange(event : { detail : { current : number } }) {
+		currentIndex.value = event.detail.current
+		if (event.detail.current < teachers.value.length) lastTeacherIndex.value = event.detail.current
+	}
+
+	function selectTeacher(index : number) {
+		currentIndex.value = index
+	}
+
+	function finishManager() {
+		currentIndex.value = lastTeacherIndex.value
+	}
+
+	function persist() {
+		uni.setStorageSync(STORAGE_TEACHERS, JSON.stringify(teachers.value))
+		const extras : string[] = []
+		for (let i = 0; i < avatarOptions.value.length; i++) {
+			const path = avatarOptions.value[i]
+			if (DEFAULT_AVATARS.indexOf(path) === -1) extras.push(path)
+		}
+		uni.setStorageSync(STORAGE_AVATARS, JSON.stringify(extras))
+	}
+
+	function loadFromStorage() {
+		const rawTeachers = uni.getStorageSync(STORAGE_TEACHERS) as string
+		const hadStoredTeachers = rawTeachers != null && rawTeachers.length > 0
+		if (hadStoredTeachers) {
+			try {
+				// 注意：即使解析出来是空数组也要采用，否则「全部删除后重启」会退回默认数据
+				teachers.value = JSON.parse<Array<Teacher>>(rawTeachers)
+			} catch (e) {
+				console.log('读取角色列表失败', e)
+			}
+		}
+		// 老角色的空地址保持为空，不再自动补测试地址。
+		// 拨号时会拦下来引导用户去设置页填写，避免偷偷连到默认服务器。
+		const rawAvatars = uni.getStorageSync(STORAGE_AVATARS) as string
+		if (rawAvatars != null && rawAvatars.length > 0) {
+			try {
+				const extras = JSON.parse<Array<string>>(rawAvatars)
+				const merged = DEFAULT_AVATARS.slice(0)
+				for (let i = 0; i < extras.length; i++) merged.push(extras[i])
+				avatarOptions.value = merged
+			} catch (e) {
+				console.log('读取头像列表失败', e)
+			}
+		}
+		if (currentIndex.value > teachers.value.length) currentIndex.value = teachers.value.length
+		if (lastTeacherIndex.value > teachers.value.length - 1) {
+			lastTeacherIndex.value = teachers.value.length > 0 ? teachers.value.length - 1 : 0
+		}
+	}
+
+	// 把临时图片复制到应用私有目录，重启后仍然可读
+	function saveAvatarToLocal(tempPath : string) : string {
+		const dir = uni.env.USER_DATA_PATH + '/avatars'
+		const fm = uni.getFileSystemManager()
+		try {
+			fm.mkdirSync(dir, true)
+		} catch (e) {
+			// 目录已存在，忽略
+		}
+		let ext = '.jpg'
+		const dotIndex = tempPath.lastIndexOf('.')
+		if (dotIndex > 0) {
+			ext = tempPath.substring(dotIndex)
+			const queryIndex = ext.indexOf('?')
+			if (queryIndex > 0) ext = ext.substring(0, queryIndex)
+		}
+		const dest = dir + '/avatar_' + Date.now().toString() + ext
+		try {
+			fm.copyFileSync(tempPath, dest)
+			return dest
+		} catch (e) {
+			console.log('保存头像失败', e)
+			return tempPath
+		}
+	}
+
+	function openRoleDrawer() {
+		editingIndex.value = -1
+		roleName.value = ''
+		// 新建角色地址留空，由用户自己填写 OTA 地址
+		roleAddress.value = ''
+		roleMac.value = generateMac()
+		nameError.value = ''
+		addressError.value = ''
+		selectedAvatarIndex.value = 0
+		resetAvatarScroll()
+		showRoleDrawer.value = true
+		roleDrawerOpen.value = true
+	}
+
+	// input 组件没有 clearable 属性，自己挂个 × 按钮把值置空
+	function clearRoleName() {
+		roleName.value = ''
+		nameError.value = ''
+	}
+
+	function clearRoleAddress() {
+		roleAddress.value = ''
+		addressError.value = ''
+	}
+
+	function editTeacher(index : number) {
+		if (index < 0 || index >= teachers.value.length) return
+		const teacher = teachers.value[index]
+		editingIndex.value = index
+		roleName.value = teacher.name
+		// 空地址就让它空着，用户可在保存时补上；拨号处另有拦截引导
+		const storedAddr = teacher.address
+		roleAddress.value = (storedAddr == null) ? '' : storedAddr
+		roleMac.value = teacher.mac
+		nameError.value = ''
+		addressError.value = ''
+		let avatarIndex = avatarOptions.value.indexOf(teacher.image)
+		if (avatarIndex < 0) {
+			avatarOptions.value.push(teacher.image)
+			avatarIndex = avatarOptions.value.length - 1
+		}
+		selectedAvatarIndex.value = avatarIndex
+		scrollToAvatar(avatarIndex)
+		showRoleDrawer.value = true
+		roleDrawerOpen.value = true
+	}
+
+	// 删除前先弹自定义确认框，确认后走 doDelete
+	function deleteTeacher(index : number) {
+		if (index < 0 || index >= teachers.value.length) return
+		dialogTitle.value = '删除角色'
+		dialogMessage.value = '确定删除「' + teachers.value[index].name + '」吗？删除后无法恢复。'
+		dialogConfirmText.value = '删除'
+		dialogCancelText.value = '取消'
+		dialogDanger.value = true
+		dialogAction.value = 'delete'
+		dialogTargetIndex.value = index
+		dialogVisible.value = true
+	}
+
+	function doDelete(index : number) {
+		if (index < 0 || index >= teachers.value.length) return
+		teachers.value.splice(index, 1)
+		if (teachers.value.length === 0) {
+			currentIndex.value = 0
+			lastTeacherIndex.value = 0
+		} else {
+			if (index < currentIndex.value) currentIndex.value = currentIndex.value - 1
+			if (currentIndex.value > teachers.value.length) currentIndex.value = teachers.value.length
+			if (lastTeacherIndex.value > teachers.value.length - 1) lastTeacherIndex.value = teachers.value.length - 1
+		}
+		persist()
+		uni.showToast({ title: '已删除', icon: 'none' })
+	}
+
+	// 恢复示例数据：清掉自定义角色和上传的头像，回到出厂状态
+	function askRestore() {
+		dialogTitle.value = '恢复示例数据'
+		dialogMessage.value = '将重置为 4 个示例角色，当前修改会丢失。'
+		dialogConfirmText.value = '恢复'
+		dialogCancelText.value = '取消'
+		dialogDanger.value = true
+		dialogAction.value = 'restore'
+		dialogTargetIndex.value = -1
+		dialogVisible.value = true
+	}
+
+	function doRestore() {
+		teachers.value = buildDefaultTeachers()
+		avatarOptions.value = DEFAULT_AVATARS.slice(0)
+		selectedAvatarIndex.value = 0
+		lastTeacherIndex.value = 0
+		// 恢复后留在「系统管理」页：它是 swiper 的最后一页，索引正好等于角色数量。
+		// 不能写 0，否则会滑回第一个角色页，用户还得再划回来。
+		const managerIndex = teachers.value.length
+		currentIndex.value = managerIndex
+		// 角色数量变了，swiper 重建列表的同一帧里可能把 current 夹回旧范围，
+		// 隔一帧确认一次（@change 会把被夹后的值同步回来，所以这里能看出来）
+		setTimeout(() => {
+			if (currentIndex.value !== managerIndex) currentIndex.value = managerIndex
+		}, 60)
+		persist()
+		uni.showToast({ title: '已恢复示例数据', icon: 'none' })
+	}
+
+	function onDialogCancel() {
+		dialogVisible.value = false
+	}
+
+	function closeRoleDrawer() {
+		roleDrawerOpen.value = false
+		setTimeout(() => { showRoleDrawer.value = false }, 280)
+	}
+
+	// 手机实体返回键：有浮层时先关浮层，别直接退出应用。
+	// 返回 true 表示拦下这次返回，false 则走默认行为。
+	// 注意：这个回调不能写成 async，否则拦不住默认返回。
+	onBackPress((options : OnBackPressOptions) : boolean => {
+		// 代码里主动调 navigateBack 时不要拦，避免自己把自己卡住
+		if (options.from === 'navigateBack') return false
+		// 弹窗优先级最高，它盖在抽屉上面
+		if (dialogVisible.value) {
+			onDialogCancel()
+			return true
+		}
+		// 用 roleDrawerOpen 而不是 showRoleDrawer：收起动画期间（280ms）已经算关闭，
+		// 这时再按返回应该直接走默认逻辑，不然要连按两次才退得出去
+		if (roleDrawerOpen.value) {
+			closeRoleDrawer()
+			return true
+		}
+		return false
+	})
+
+	function addAvatarFrom(tempPath : string) {
+		const localPath = saveAvatarToLocal(tempPath)
+		avatarOptions.value.push(localPath)
+		const index = avatarOptions.value.length - 1
+		selectedAvatarIndex.value = index
+		// 新图插在上传框左边，滚过去让用户看到
+		scrollToAvatar(index)
+	}
+
+	// 比例/尺寸不合适时先问一句，别让用户传完才发现被裁得只剩一条
+	function askUseAvatar(tempPath : string, title : string, content : string) {
+		dialogTitle.value = title
+		dialogMessage.value = content
+		dialogConfirmText.value = '仍然使用'
+		dialogCancelText.value = '重新选择'
+		dialogDanger.value = false
+		dialogAction.value = 'avatar'
+		dialogTargetIndex.value = -1
+		dialogAvatarPath.value = tempPath
+		dialogVisible.value = true
+	}
+
+	function onDialogConfirm() {
+		dialogVisible.value = false
+		const action = dialogAction.value
+		dialogAction.value = ''
+		if (action === 'restore') {
+			doRestore()
+		} else if (action === 'delete') {
+			doDelete(dialogTargetIndex.value)
+		} else if (action === 'avatar') {
+			addAvatarFrom(dialogAvatarPath.value)
+		} else if (action === 'ota-setting') {
+			// 直接打开这个角色的编辑抽屉，光标落在地址输入框，省得用户自己找
+			editTeacher(dialogTargetIndex.value)
+		}
+	}
+
+	function validateAvatar(tempPath : string) {
+		uni.getImageInfo({
+			src: tempPath,
+			success: (info) => {
+				if (info.width < 300 || info.height < 300) {
+					askUseAvatar(tempPath, '图片太小',
+						'这张图只有 ' + info.width + '×' + info.height + '，放大后会模糊，建议换一张更清晰的。')
+					return
+				}
+				if (info.width > info.height) {
+					askUseAvatar(tempPath, '建议用竖图',
+						'这张是横图，放进卡片会裁掉两侧、只保留中间部分。仍要使用吗？')
+					return
+				}
+				addAvatarFrom(tempPath)
+			},
+			fail: (_) => {
+				// 拿不到图片信息就直接放行，不挡正常流程
+				addAvatarFrom(tempPath)
+			}
+		})
+	}
+
+	function chooseAvatar() {
+		uni.chooseImage({
+			count: 1,
+			// compressed 让系统相册先压一道，原图动辄 5-10MB，没必要
+			sizeType: ['compressed'],
+			// 只允许相册，不支持拍照：头像要长期保存，随手拍的图质量和构图都不可控
+			sourceType: ['album'],
+			success: (res) => {
+				const paths = res.tempFilePaths
+				if (paths.length === 0) return
+				const tempPath = paths[0]
+				const fm = uni.getFileSystemManager()
+				fm.getFileInfo({
+					filePath: tempPath,
+					success: (info) => {
+						// size 单位是字节
+						if (info.size > MAX_AVATAR_SIZE) {
+							uni.showToast({
+								title: '图片超过 2MB，请换一张',
+								icon: 'none'
+							})
+							return
+						}
+						validateAvatar(tempPath)
+					},
+					fail: (_) => {
+						// 拿不到文件信息就不拦，避免个别机型直接不可用
+						validateAvatar(tempPath)
+					}
+				})
+			},
+			fail: (err) => {
+				// 1101001 是用户主动取消，不提示
+				if (err.errCode !== 1101001) {
+					uni.showToast({ title: '选择图片失败', icon: 'none' })
+				}
+			}
+		})
+	}
+
+	function saveRole() {
+		const name = roleName.value.trim()
+		const address = roleAddress.value.trim()
+		let mac = roleMac.value.trim().toUpperCase()
+		// 每次提交先清空，再把所有字段一次性校验完，让用户一眼看到全部问题
+		nameError.value = ''
+		addressError.value = ''
+		let hasError = false
+		if (name.length === 0) {
+			nameError.value = '请填写角色名称'
+			hasError = true
+		} else {
+			// 编辑时允许保留自己的名字，只和别的角色比较
+			const duplicated = teachers.value.some((teacher, index) => index !== editingIndex.value && teacher.name.toLowerCase() === name.toLowerCase())
+			if (duplicated) {
+				nameError.value = '该角色名称已存在'
+				hasError = true
+			}
+		}
+		if (address.length === 0) {
+			addressError.value = '请填写 OTA 地址'
+			hasError = true
+		} else if (!/^https?:\/\/\S+\/$/.test(address)) {
+			addressError.value = '请输入有效的 OTA 地址，并以 /xiaozhi/ota/ 结尾'
+			hasError = true
+		}
+		if (hasError) return
+		// MAC 已改为自动生成，不再让用户填；万一为空或非法就当场补一个
+		if (!/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(mac)) {
+			mac = generateMac()
+		}
+		const image = avatarOptions.value[selectedAvatarIndex.value]
+		if (editingIndex.value >= 0 && editingIndex.value < teachers.value.length) {
+			teachers.value[editingIndex.value] = { name, image, mac, address }
+		} else {
+			teachers.value.push({ name, image, mac, address })
+			// 跳到刚新增的那张卡：push 之后新卡的下标是 length - 1，
+			// 写成 length 会落到最后一个 swiper-item（管理页），拨号按钮和圆点都被 v-if 隐藏
+			currentIndex.value = teachers.value.length - 1
+			lastTeacherIndex.value = currentIndex.value
+		}
+		persist()
+		closeRoleDrawer()
+	}
+
+	onMounted(() => {
+		loadFromStorage()
+	})
+
+	// A/B 测试：iOS 滑动卡顿优化验证。把四个默认角色图临时指向 test 下的压缩图，
+	// static 原图和 storage 里已存的路径都不动。测试结束后删掉这个映射即可还原。
+	// 成对存放：[旧路径, 新路径, 旧路径, 新路径, ...]，避免对象字面量的 UTS 兼容问题。
+	// /static 是代码包资源，直接可用；应用私有目录的绝对路径要补 file:// 前缀才能被 image 组件读取
+	function toDisplaySrc(path : string) : string {
+		if (path.startsWith('file://') || path.startsWith('http')) return path
+		if (path.startsWith('/storage') || path.startsWith('/sdcard') || path.startsWith('/data')) {
+			return 'file://' + path
+		}
+		return path
+	}
+
+	function getSlideClass(index : number) {
+		if (index === currentIndex.value) return 'slide-card-active'
+		if (index === currentIndex.value - 1) return 'slide-card-previous'
+		if (index === currentIndex.value + 1) return 'slide-card-next'
+		return 'slide-card-away'
+	}
+
+	const clickCallBtn = () => {
+		const teacher = teachers.value[currentIndex.value]
+		if (teacher == null) return
+		// 没填 OTA 地址就不跳转：先弹窗引导去设置，避免进了通话页才发现连不上。
+		// 地址已去掉默认值，这里才是「必须填写」的唯一把关点。
+		const address = teacher.address == null ? '' : teacher.address.trim()
+		if (address.length === 0) {
+			dialogTitle.value = '还没设置 OTA 地址'
+			dialogMessage.value = '「' + teacher.name + '」还没有 OTA 地址，请先填写小智服务的地址再拨号。'
+			dialogConfirmText.value = '去设置'
+			dialogCancelText.value = '取消'
+			dialogDanger.value = false
+			dialogAction.value = 'ota-setting'
+			dialogTargetIndex.value = currentIndex.value
+			dialogVisible.value = true
+			return
+		}
+		// 通话页要展示的角色信息先落到存储里，比在 URL 上拼参数稳（沙盒路径里全是斜杠）
+		const target : CallTarget = { name: teacher.name, image: teacher.image, mac: teacher.mac, address: teacher.address }
+		uni.setStorageSync(CALL_TARGET_KEY, JSON.stringify(target))
+		uni.navigateTo({
+			url: '/pages/call/call'
+		})
+	}
+</script>
+
+<style lang="scss" scoped>
+	.voice-container {
+		display: flex;
+		flex-direction: column;
+		width: 100%;
+		height: 100%;
+		background-color: #000;
+	}
+
+	.drawer-overlay {
+		position: fixed;
+		left: 0;
+		top: var(--status-bar-height);
+		z-index: 20;
+		width: 100%;
+		height: calc(100% - var(--status-bar-height));
+		background-color: rgba(0, 0, 0, 0.58);
+	}
+
+	.role-drawer {
+		display: flex;
+		flex-direction: column;
+		position: fixed;
+		left: 0;
+		bottom: 0;
+		z-index: 21;
+		width: 100%;
+		height: calc(100% - var(--status-bar-height));
+		padding-top: 8px;
+		padding-bottom: 14px;
+		box-sizing: border-box;
+		border-radius: 18px 18px 0 0;
+		background-color: #0b0b0d;
+		/* 常驻挂载：元素始终存在，尺寸始终有效，transition 才有真实的起止值 */
+		transform: translateY(100%);
+		transition-property: transform;
+		transition-duration: 280ms;
+		transition-timing-function: ease-out;
+	}
+
+	.role-drawer-open {
+		transform: translateY(0);
+	}
+
+	.drawer-header {
+		display: flex;
+		flex-direction: row;
+		align-items: center;
+		justify-content: space-between;
+		min-height: 54px;
+		padding: 0 22px;
+	}
+
+	.drawer-cancel,
+	.drawer-header-spacer {
+		width: 56px;
+	}
+
+	.drawer-cancel {
+		color: #d1d3d6;
+		font-size: 16px;
+	}
+
+	.drawer-title {
+		color: #f5f6f7;
+		font-size: 20px;
+		font-weight: 700;
+	}
+
+	.drawer-form {
+		flex: 1;
+		min-height: 0;
+		padding: 0 14px;
+		box-sizing: border-box;
+	}
+
+	.form-field {
+		display: flex;
+		flex-direction: column;
+	}
+
+	.avatar-field {
+		margin-top: 20px;
+	}
+
+	.avatar-hint {
+		margin-top: 10px;
+	}
+
+	.form-label {
+		margin-bottom: 12px;
+		color: #b5b8bd;
+		font-size: 14px;
+	}
+
+	.field-label-row {
+		display: flex;
+		flex-direction: row;
+		align-items: center;
+		margin-bottom: 12px;
+	}
+
+	.form-label-inline {
+		color: #b5b8bd;
+		font-size: 14px;
+	}
+
+	.avatar-scroll {
+		display: flex;
+		flex-direction: row;
+		width: 100%;
+		height: 96px;
+	}
+
+	.avatar-option {
+		position: relative;
+		flex-shrink: 0;
+		width: 78px;
+		height: 96px;
+		margin-right: 7px;
+		padding: 3px;
+		box-sizing: border-box;
+		border: 2px solid transparent;
+		border-radius: 20px;
+		background-color: #202124;
+	}
+
+	.avatar-upload {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		justify-content: center;
+		border-width: 2px;
+		border-style: solid;
+		border-color: #2c2f34;
+		background-color: #1c1d21;
+		background: linear-gradient(to bottom, #262930, #17181b);
+	}
+
+	.avatar-upload-icon {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		width: 34px;
+		height: 34px;
+		border-radius: 17px;
+		background-color: rgba(47, 198, 91, 0.16);
+	}
+
+	.avatar-upload-plus {
+		color: #2fc65b;
+		font-size: 22px;
+		line-height: 24px;
+	}
+
+	.avatar-upload-label {
+		margin-top: 7px;
+		color: #8a9099;
+		font-size: 11px;
+	}
+
+	.avatar-option-selected {
+		border-color: #2fc65b;
+	}
+
+	.avatar-image {
+		width: 100%;
+		height: 100%;
+		border-radius: 15px;
+	}
+
+	.avatar-check {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		position: absolute;
+		right: 2px;
+		top: 2px;
+		width: 21px;
+		height: 21px;
+		border-radius: 50%;
+		background-color: #2fc65b;
+	}
+
+	// uvue 只认单 class 选择器，不能写 `.avatar-check text` 这种后代选择器
+	.avatar-check-icon {
+		color: #fff;
+		font-size: 13px;
+		font-weight: 700;
+	}
+
+	.name-field {
+		margin-top: 28px;
+	}
+
+	.ota-field {
+		margin-top: 42px;
+	}
+
+	.form-input {
+		width: 100%;
+		height: 52px;
+		padding: 0 15px;
+		box-sizing: border-box;
+		border-radius: 17px;
+		/* 常态用透明边框占位，报错时只改颜色，避免布局跳动 */
+		border-width: 1px;
+		border-style: solid;
+		border-color: transparent;
+		background-color: #1d1e20;
+		color: #f4f5f6;
+		font-size: 16px;
+	}
+
+	.form-input-error {
+		border-color: #ff5b5b;
+	}
+
+	.form-placeholder {
+		color: #686c72;
+	}
+
+	/* 输入框 + 右侧清除按钮：外层负责定位，input 留出右侧空间放 × */
+	.input-wrap {
+		position: relative;
+		width: 100%;
+	}
+
+	.form-input-clearable {
+		/* 用完整简写覆盖 .form-input 的 padding，避免简写/长写混用时顺序不好判断 */
+		padding: 0 46px 0 15px;
+	}
+
+	.input-clear {
+		position: absolute;
+		right: 12px;
+		/* 输入框 52px、按钮 28px，(52-28)/2 垂直居中，不用百分比位移 */
+		top: 12px;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		width: 28px;
+		height: 28px;
+		border-radius: 14px;
+		background-color: rgba(255, 255, 255, 0.12);
+	}
+
+	.input-clear-icon {
+		color: #b5b8bd;
+		font-size: 18px;
+		line-height: 20px;
+	}
+
+	.form-hint {
+		margin-top: 18px;
+		color: #686d73;
+		font-size: 12px;
+	}
+
+	// text 默认就独占一行，uvue 的 display 只支持 flex/none，写 block 会报错
+	.field-error {
+		margin-top: 10px;
+		color: #ff5b5b;
+		font-size: 13px;
+	}
+
+	.save-role-button {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		width: 100%;
+		height: 56px;
+		margin-top: 24px;
+		margin-bottom: 16px;
+		border-radius: 18px;
+		background-color: #2fc65b;
+		box-shadow: 0 8px 20px rgba(34, 197, 94, 0.2);
+	}
+
+	.save-role-label {
+		color: #fff;
+		font-size: 17px;
+		font-weight: 700;
+	}
+
+	.content {
+		display: flex;
+		flex: 1;
+		flex-direction: column;
+		min-height: 0;
+		overflow: hidden;
+		width: 100%;
+	}
+
+	.carousel {
+		position: relative;
+		flex: 1;
+		min-height: 0;
+		width: 100%;
+	}
+
+	.carousel-swiper {
+		width: 100%;
+		height: 100%;
+	}
+
+	.call-btn-wrap {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		position: absolute;
+		left: 50%;
+		bottom: 0;
+		z-index: 2;
+		/* 特效舞台：必须 >= 光环最大尺寸(100 * 1.7)，否则四周会被裁掉 */
+		width: 172px;
+		height: 172px;
+		margin-left: -86px;
+	}
+
+	.pulse-ring {
+		position: absolute;
+		left: 50%;
+		top: 50%;
+		width: 100px;
+		height: 100px;
+		margin-left: -50px;
+		margin-top: -50px;
+		border-radius: 50%;
+		background-color: rgba(52, 199, 89, 0.8);
+		animation-name: ring-pulse;
+		animation-duration: 2.2s;
+		animation-timing-function: ease-out;
+		animation-iteration-count: infinite;
+	}
+
+	.pulse-ring-2 {
+		animation-delay: 1.1s;
+	}
+
+	.call-icon-btn {
+		display: flex;
+		justify-content: center;
+		align-items: center;
+		position: relative;
+		width: 100px;
+		height: 100px;
+		border-radius: 50%;
+		background-color: #34c759;
+		background: linear-gradient(to bottom right, #66ea88, #1fa646);
+		box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+	}
+
+	.call-icon {
+		width: 50px;
+		height: 50px;
+	}
+
+	.slide-item {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+	}
+
+	.slide-card {
+		position: relative;
+		width: 100%;
+		height: 88%;
+		overflow: hidden;
+		box-shadow: 0 18rpx 42rpx rgba(28, 55, 44, 0.2);
+		transform: scale(1);
+		transition-property: transform;
+		transition-duration: 320ms;
+		transition-timing-function: ease;
+	}
+
+	.teacher-name {
+		position: absolute;
+		top: 28px;
+		left: 0;
+		z-index: 1;
+		width: 100%;
+		color: #fff;
+		font-size: 56px;
+		font-weight: 700;
+		text-align: center;
+		text-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+	}
+
+	.image-top-shadow {
+		position: absolute;
+		top: 0;
+		left: 0;
+		z-index: 1;
+		width: 100%;
+		height: 18%;
+		background: linear-gradient(to bottom, rgba(0, 0, 0, 0.38), rgba(0, 0, 0, 0));
+	}
+
+	.image-bottom-shadow {
+		position: absolute;
+		bottom: 0;
+		left: 0;
+		z-index: 1;
+		width: 100%;
+		height: 14%;
+		background: linear-gradient(to bottom, rgba(0, 0, 0, 0), rgba(0, 0, 0, 0.95));
+	}
+
+	.slide-card-active {
+		transform: scale(1);
+		box-shadow: 0 24rpx 54rpx rgba(28, 55, 44, 0.28);
+	}
+
+	.slide-card-previous {
+		transform: scale(0.86);
+	}
+
+	.slide-card-next {
+		transform: scale(0.86);
+	}
+
+	.slide-card-away {
+		transform: scale(0.8);
+	}
+
+	.carousel-dots {
+		display: flex;
+		flex-direction: row;
+		align-items: center;
+		justify-content: center;
+	}
+
+	/* 视觉圆点只有 8px，直接点很难点中。外层套透明热区承接 @tap：
+	   横向 20px 保持紧凑（接近原 18px 间距），纵向 40px 补足原来 8px 高度的不足。 */
+	.carousel-dot-hit {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		width: 20px;
+		height: 40px;
+	}
+
+	.carousel-dot {
+		width: 8px;
+		height: 8px;
+		/* 圆角恒定不参与过渡：8px 高时渲染器会 clamp 成 4px 半径 = 完美半圆。
+		   之前用 transition:all 让圆角插值，动画结束后终值会丢，两端露出直边。 */
+		border-radius: 8px;
+		background-color: #cbd5d1;
+		/* 只过渡宽度和颜色，不碰圆角 */
+		transition-property: width, background-color;
+		transition-duration: 280ms;
+		transition-timing-function: ease;
+	}
+
+	.carousel-dot-active {
+		width: 18px;
+		background-color: #22c55e;
+	}
+
+	.voice-image {
+		border-top-left-radius: 36px;
+		border-top-right-radius: 36px;
+		width: 100%;
+		height: 100%;
+	}
+
+	.manager-slide {
+		padding: 8px 6px;
+		box-sizing: border-box;
+	}
+
+	.manager-shell {
+		display: flex;
+		flex-direction: column;
+		width: 100%;
+		height: 100%;
+		padding: 32px 16px 18px;
+		box-sizing: border-box;
+		border-radius: 40px;
+		background-color: #101112;
+	}
+
+	.manager-header {
+		display: flex;
+		flex-direction: row;
+		align-items: flex-end;
+		justify-content: space-between;
+		margin: 2px 4px 18px;
+	}
+
+	.manager-heading {
+		display: flex;
+		flex-direction: column;
+	}
+
+	.manager-title {
+		color: #f5f6f7;
+		font-size: 30px;
+		font-weight: 700;
+	}
+
+	.manager-count {
+		margin-top: 4px;
+		color: #85898e;
+		font-size: 13px;
+	}
+
+	.done-button {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		width: 66px;
+		height: 38px;
+		border-radius: 22px;
+		background-color: #292b2f;
+	}
+
+	.done-label {
+		color: #f3f4f5;
+		font-size: 14px;
+		font-weight: 600;
+	}
+
+	.add-teacher-entry {
+		display: flex;
+		flex-direction: row;
+		align-items: center;
+		justify-content: center;
+		min-height: 56px;
+		margin-bottom: 16px;
+		border-radius: 17px;
+		background-color: #2fc65b;
+		box-shadow: 0 8px 18px rgba(34, 197, 94, 0.16);
+	}
+
+	.add-teacher-plus {
+		margin-right: 8px;
+		color: #fff;
+		font-size: 24px;
+		line-height: 1;
+	}
+
+	.add-teacher-label {
+		color: #fff;
+		font-size: 16px;
+		font-weight: 700;
+	}
+
+	.teacher-list {
+		flex: 1;
+		height: 0;
+		min-height: 0;
+	}
+
+	.teacher-row {
+		display: flex;
+		flex-direction: row;
+		align-items: center;
+		min-height: 110px;
+		margin-bottom: 10px;
+		padding: 12px;
+		box-sizing: border-box;
+		border-radius: 22px;
+		background-color: #1a1b1d;
+	}
+
+	.teacher-avatar {
+		width: 58px;
+		height: 58px;
+		margin-right: 12px;
+		border-radius: 17px;
+		flex-shrink: 0;
+	}
+
+	.teacher-details {
+		display: flex;
+		flex: 1;
+		flex-direction: column;
+		min-width: 0;
+		overflow: hidden;
+	}
+
+	.teacher-row-name {
+		margin-bottom: 3px;
+		color: #f5f6f7;
+		font-size: 17px;
+		font-weight: 700;
+	}
+
+	.teacher-address {
+		width: 100%;
+		margin-top: 2px;
+		color: #c0c4c9;
+		font-size: 11px;
+		white-space: nowrap;
+		text-overflow: ellipsis;
+		overflow: hidden;
+	}
+
+	.teacher-url {
+		color: #969ba1;
+	}
+
+	.teacher-actions {
+		display: flex;
+		flex-direction: column;
+		margin-left: 8px;
+	}
+
+	.teacher-action {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		width: 40px;
+		height: 40px;
+		border-radius: 14px;
+		background-color: #292b2f;
+	}
+
+	.action-icon {
+		width: 19px;
+		height: 19px;
+	}
+
+	.action-icon-delete {
+		width: 18px;
+		height: 18px;
+	}
+
+	.edit-action {
+		/* 替代 gap：两个操作按钮之间的 6px 间距 */
+		margin-bottom: 6px;
+	}
+
+	.restore-entry {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		min-height: 32px;
+	}
+
+	.restore-label {
+		color: #777c82;
+		font-size: 13px;
+	}
+
+	@keyframes ring-pulse {
+		0% {
+			transform: scale(1);
+			opacity: 0.7;
+		}
+
+		70% {
+			transform: scale(1.42);
+			opacity: 0.24;
+		}
+
+		100% {
+			transform: scale(1.7);
+			opacity: 0;
+		}
+	}
+
+	.status-bar {
+		flex-shrink: 0;
+		height: var(--status-bar-height);
+		width: 100%;
+	}
+
+	/* iOS 滑动流畅性修复：仅 iOS 生效，安卓/鸿蒙走上面的原始样式。
+	   卡顿主因是切换帧上 5 张卡同时跑 transform + box-shadow 过渡，
+	   这里只关这两项。拨号光环动画保留（iOS 也要有光圈），其基础样式见上方
+	   .pulse-ring / .pulse-ring-2 / @keyframes ring-pulse。 */
+	/* #ifdef APP-IOS */
+	.slide-card,
+	.slide-card-active {
+		box-shadow: none;
+		transition-property: none;
+	}
+	/* #endif */
+</style>
