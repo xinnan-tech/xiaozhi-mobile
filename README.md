@@ -6,6 +6,10 @@
 
 手动触发语音对话，支持实时打断。知识问答、文本朗读、语音输入。可以通过服务端接入工具调用。
 
+![通话界面](./docs/slides/xiaozhi-home-call.svg)
+
+![角色配置界面](./docs/slides/xiaozhi-role-config.svg)
+
 ## 快速开始
 
 安装包可以在 Releases 页下载。首次启动时需要填入自己的服务端地址，应用不预置任何默认服务端。
