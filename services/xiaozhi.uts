@@ -1,10 +1,3 @@
-// 小智语音服务客户端（uni-app x 版）
-// 协议来源：hmx-big-data/frontend/src/services/xiaozhi.ts
-// 差异：浏览器那套 getUserMedia + Web Audio 在 uvue 里没有，
-//      这里改成 uni.request + uni.connectSocket。音频走纯 PCM 裸流：
-//      上行固定 16k（服务端 VAD/ASR 按 16k 处理），下行按 hello 回显采样率播；
-//      采播原生 API 见 pcm-audio.uts。
-
 import { PLAY_SAMPLE_RATE } from '@/services/pcm-audio.uts'
 
 const CLIENT_ID = 'xiaozhi-mobile-app'
