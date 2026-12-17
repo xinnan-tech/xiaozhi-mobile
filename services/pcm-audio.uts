@@ -41,9 +41,13 @@ export async function requestMicPermission() : Promise<boolean> {
 		return true
 	}
 	pcmRequestPermission()
-	// 系统弹框需要用户点一下，最多等 10 秒
+	// 系统弹框需要用户点一下，最多等 10 秒。
+	// 权限已在系统设置里关闭时，弹框根本不会出现，这里会空等满 10 秒——
+	// 拨号按钮那段时间表现为「点了没反应」。缩短到 5 秒：首次授权用户点
+	// 「允许」通常在 1-2 秒内完成，5 秒足够；被拒时也能更快把结果交回 UI
+	// 去弹「去系统设置」引导。
 	let waited = 0
-	while (waited < 10000) {
+	while (waited < 5000) {
 		await delay(200)
 		waited = waited + 200
 		if (pcmHasPermission()) {
@@ -51,7 +55,7 @@ export async function requestMicPermission() : Promise<boolean> {
 			return true
 		}
 	}
-	console.log('[mic] 授权超时')
+	console.log('[mic] 授权超时（可能被系统关闭，需引导去设置）')
 	return false
 	// #endif
 	// #ifndef APP-ANDROID && APP-IOS && APP-HARMONY

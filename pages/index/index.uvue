@@ -529,6 +529,15 @@
 		} else if (action === 'ota-setting') {
 			// 直接打开这个角色的编辑抽屉，光标落在地址输入框，省得用户自己找
 			editTeacher(dialogTargetIndex.value)
+		} else if (action === 'mic-permission') {
+			// 麦克风权限被系统关闭：跳系统授权页让用户手动打开。
+			// 权限一旦被用户选了「拒绝/不再询问」，系统不会再弹授权框，
+			// App 内任何 requestPermission 都无效，只能引导去设置。
+			uni.openAppAuthorizeSetting({
+				fail: () => {
+					uni.showToast({ title: '打不开设置页，请到系统设置里手动开启麦克风权限', icon: 'none' })
+				}
+			})
 		}
 	}
 
@@ -684,10 +693,23 @@
 			return
 		}
 		dialing = true
+		// 权限检查可能要等系统弹框，先给个可见反馈，避免「点了没反应」。
+		// 权限已授予时 requestMicPermission 立即返回，这个 loading 一闪而过，无感。
+		uni.showLoading({ title: '正在检查麦克风权限…', mask: true })
 		try {
 			const granted = await requestMicPermission()
+			uni.hideLoading()
 			if (!granted) {
-				uni.showToast({ title: '录音权限是通话必需的', icon: 'none' })
+				// 权限被系统关闭时弹框不会出现，光靠 toast 一闪而过用户会以为没反应。
+				// 弹确认框明确引导去系统设置，这是个死循环的唯一出口。
+				dialogTitle.value = '需要麦克风权限'
+				dialogMessage.value = '通话必须用到麦克风。你的麦克风权限可能已关闭，请到系统设置里允许后回来重试。'
+				dialogConfirmText.value = '去设置'
+				dialogCancelText.value = '取消'
+				dialogDanger.value = false
+				dialogAction.value = 'mic-permission'
+				dialogTargetIndex.value = -1
+				dialogVisible.value = true
 				return
 			}
 			// 通话页要展示的角色信息先落到存储里，比在 URL 上拼参数稳（沙盒路径里全是斜杠）
@@ -697,6 +719,7 @@
 				url: '/pages/call/call'
 			})
 		} catch (e) {
+			uni.hideLoading()
 			console.log('[dial] permission check failed: ' + String(e))
 			uni.showToast({ title: '录音权限检查失败，请重试', icon: 'none' })
 		} finally {
