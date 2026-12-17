@@ -69,9 +69,15 @@ function attachAec(r : AudioRecord) {
 
 // 全双工必须让系统进入通话模式：AEC 的参考信号走通信通路，
 // 普通模式下效果器拿不到下行参考，回声消不掉。同时强制外放，避免声音从听筒出。
+// 幂等标志：播放器建轨调一次、采集启动又调一次。setMode/setSpeakerphoneOn 会触发
+// 音频路由重建，第二次调用正好打断刚开始播的第一句话（开头断续、只剩后半句）。
+// 已经进过通话模式就不再重复调用，从根上消除这次路由抖动。
+let commModeEntered : boolean = false
 function enterCommMode() {
+	if (commModeEntered) return
 	const am = getAudioManager()
 	if (am == null) return
+	commModeEntered = true
 	try {
 		am.setMode(AudioManager.MODE_IN_COMMUNICATION)
 	} catch (e) {
@@ -85,6 +91,7 @@ function enterCommMode() {
 // 挂断后必须退回普通模式，否则系统会一直按通话策略处理音频，
 // 别的 App 放音乐/打电话都会不正常。
 function leaveCommMode() {
+	commModeEntered = false
 	const am = getAudioManager()
 	if (am == null) return
 	try {
@@ -106,6 +113,16 @@ let trackChannels : number = 0
 // 当前用的输出流类型。全双工下走 STREAM_VOICE_CALL，音量由通话音量控制。
 let trackStream : Int = AudioManager.STREAM_MUSIC
 let trackStartFail : string = ''
+// 建轨后不立即 play：MODE_STREAM 空缓冲 start 会 underrun，吞掉第一句话的开头。
+// 也不能「写 1 帧就 play」——play() 本身有启动瞬态（首次拉起 AudioTrack 线程 +
+// 通话路由切换），这一瞬态会吞掉紧随 play 的第二帧，表现成「第一个字能听、
+// 第二个字丢、第三个字开始正常」。所以攒够几帧预缓冲再 play，让瞬态消耗在
+// 预缓冲上，正式内容从稳定态开始播。
+let trackStarted : boolean = false
+let trackBuffered : number = 0
+// 预缓冲字节阈值：按采样率算约 120ms 的音频（16bit 单声道 = rate*2 字节/秒）。
+// 太小压不住 play 启动瞬态，太大首句延迟明显。120ms 是稳与快的折中。
+let trackPrimeBytes : number = 0
 
 // 采集侧的攒帧状态：凑够 frameSize 才吐一帧，避免上层处理不定长数据
 let frameSize : number = 0
@@ -472,8 +489,14 @@ export const pcmStartPlayer : PcmStartPlayer = function (sampleRate : number, ch
 			t.release()
 			return false
 		}
-		t.play()
+		// 不在建轨时 play()。空缓冲 AudioTrack 一 play 就 underrun，服务端第一句话
+		// 的前几帧正好撞上这个窗口，表现成「开头断续、只剩后半句」。
+		// 改成第一帧数据成功写进缓冲后再 play（见 pcmWrite），起步即有声。
 		track = t
+		trackStarted = false
+		trackBuffered = 0
+		// 16bit 单声道每秒 rate*2 字节，120ms ≈ rate*2*0.12；声道翻倍则乘 ch。
+		trackPrimeBytes = (sampleRate * 2 * ch * 0.12).toInt()
 		trackStream = AudioManager.STREAM_VOICE_CALL
 		trackRate = sampleRate
 		trackChannels = ch
@@ -502,6 +525,13 @@ export const pcmWrite : PcmWrite = function (pcm : ArrayBuffer) {
 		trackLastWrite = n
 		if (n > 0) {
 			trackWrote = trackWrote + n
+			trackBuffered = trackBuffered + n
+			// 攒够预缓冲再 play：play() 的首次启动瞬态会吃掉紧随的几帧，
+			// 让这段瞬态消耗在预缓冲上，正式音频从稳定态开始，不会丢第二帧。
+			if (!trackStarted && trackBuffered >= trackPrimeBytes) {
+				t.play()
+				trackStarted = true
+			}
 		} else {
 			trackFail = trackFail + 1
 		}
@@ -514,6 +544,9 @@ export const pcmWrite : PcmWrite = function (pcm : ArrayBuffer) {
 export const pcmStopPlayer : PcmStopPlayer = function () {
 	const t = track
 	track = null
+	trackStarted = false
+	trackBuffered = 0
+	trackPrimeBytes = 0
 	trackChannels = 0
 	if (t == null) return
 	try {
@@ -525,6 +558,10 @@ export const pcmStopPlayer : PcmStopPlayer = function () {
 		t.release()
 	} catch (e) {
 	}
+	// 两端都停了才退出通话模式。stopAudio 的顺序是先停采集再停播放器，
+	// 所以采集停时 track 还在、没退；这里播放器也停了，才是对称的清理点。
+	// 少了这一步，commModeEntered 会残留到下次拨号，enterCommMode 幂等判断直接跳过。
+	if (recorder == null) leaveCommMode()
 }
 
 // 播放自检：有字幕却没声音时看这一行
@@ -549,7 +586,10 @@ export const pcmPlayerDiag : PcmPlayerDiag = function () : string {
 		return 'none rate=' + trackRate + ' ch=' + trackChannels + ' wrote=' + trackWrote + 'B fail=' + trackFail + volInfo +
 			(trackStartFail.length > 0 ? (' failMsg=' + trackStartFail) : '')
 	}
-	return 'state=' + t.getState() + ' play=' + t.getPlayState() + ' rate=' + trackRate +
+	// started 标 play 是否已触发；buf/prime 看预缓冲攒到多少才起播，
+	// 排查「丢第二帧」时确认 started 翻转时机和 prime 阈值是否合理。
+	return 'state=' + t.getState() + ' play=' + t.getPlayState() + ' started=' + trackStarted +
+		' buf=' + trackBuffered + '/' + trackPrimeBytes + ' rate=' + trackRate +
 		' ch=' + trackChannels + ' wrote=' + trackWrote + 'B fail=' + trackFail + ' last=' + trackLastWrite + volInfo +
 		(trackStartFail.length > 0 ? (' failMsg=' + trackStartFail) : '')
 }

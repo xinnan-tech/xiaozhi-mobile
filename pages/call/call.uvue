@@ -84,6 +84,9 @@
 	let client : XiaozhiClient | null = null
 	let capture : PcmCapture | null = null
 	let player : PcmPlayer | null = null
+	// 播放器预热任务：进页面就发起、startAudio 里等待，和 OTA+WS 握手并行。
+	// 首次 play() 的瞬态藏在网络握手时间里，用户不用额外等一个「准备音频」阶段。
+	let playerWarmPromise : Promise<boolean> | null = null
 	// 纯 PCM：上行采集固定 16k，下行采样率取服务端 hello 回显（见 client.downlinkSampleRate）。
 	// 裸 PCM 没有容器头，播放器只能按回显建轨，否则变调。
 	// 连续几秒没采到任何声音（峰值≈0），用来判断麦克风是不是根本没在给数据
@@ -158,6 +161,60 @@
 		}
 	}
 
+	// 简单 sleep，预热时按帧节奏喂静音用
+	function delay(ms : number) : Promise<void> {
+		return new Promise<void>((resolve) => {
+			setTimeout(() => {
+				resolve()
+			}, ms)
+		})
+	}
+
+	// 给已建轨的播放器喂一段静音，跑过 play() 首次启动 + 路由切换的瞬态。
+	// 静音全是 0，听不见。下行 24000Hz/16bit/单声道/60ms = 2880 字节一帧。
+	// 原生层攒够约 120ms（5760 字节）才触发 play，后面继续喂让瞬态过去。
+	async function primePlayer(p : PcmPlayer) : Promise<void> {
+		// iOS 绝不喂这段预热静音：Swift 的 PcmAudioNative 自带 pendingReplay + 看门狗
+		// 专保首句，靠 playedBufs 是否为 0 判断图是否活着、决定重建后是否重放。
+		// 预热静音会把 playedBufs 推涨、清空 pendingReplay，真 TTS 首句到达时被当成
+		// 「已经播过」，看门狗切到 20 帧慢阈值且不重放，前 20 帧被吞 = 首句吞字。
+		// iOS 让 Swift 的机制作用在真首句上，这里一帧都不写。
+		// 运行时判断平台，不用条件编译：两端共用同一份 JS，避免编译期分支踩坑。
+		let ios = false
+		try {
+			ios = uni.getSystemInfoSync().osName === 'ios'
+		} catch (e) {
+		}
+		if (ios) {
+			console.log('[audio] iOS 跳过 JS 预热（Swift 看门狗自保首句）')
+			return
+		}
+		const silence = new ArrayBuffer(2880)
+		for (let i = 0; i < 12; i++) {
+			p.write(silence)
+			await delay(30)
+		}
+		console.log('[audio] 预热完成 ' + p.diagnostics())
+	}
+
+	// 进页面就建轨 + 预热，拨号前完成。这样 AudioTrack 首次 play() 和
+	// enterCommMode 的路由切换瞬态都消耗在没人听的阶段，首句 TTS 到达时无缝播放。
+	async function initPlayer() : Promise<boolean> {
+		console.log('[audio] 预初始化播放器开始')
+		const newPlayer = new PcmPlayer()
+		const ok = newPlayer.start(PLAY_SAMPLE_RATE, 1)
+		console.log('[audio] 预初始化建轨返回 ' + ok)
+		if (!ok) {
+			setSubtitle(newPlayer.lastError, false)
+			return false
+		}
+		player = newPlayer
+		await primePlayer(newPlayer)
+		if (hungUp) return false
+		console.log('[audio] 预初始化播放器完成')
+		return true
+	}
+
 	onMounted(() => {
 		const target = loadTarget()
 		if (target == null) {
@@ -170,6 +227,10 @@
 			setSubtitle('还没设置 OTA 地址，请回角色设置里填写后再拨号', false)
 			return
 		}
+		// 预热和网络握手并行：发起预热后立刻拨号，不串行等待。
+		// OTA 请求 + WS 连接通常几百毫秒以上，足够吃掉预热时间；
+		// startAudio 里会 await 这个任务，确保首句 TTS 到达时播放器已稳态。
+		playerWarmPromise = initPlayer()
 		startCall(target.address, target.mac)
 	})
 
@@ -261,35 +322,51 @@
 		// async 函数里抛异常不 catch 会静默死掉，现象就是「只有欢迎语、说话没反应、
 		// 连一条诊断日志都没有」。分步打点 + 兜底，下次看日志就知道卡在哪一步。
 		console.log('[audio] startAudio 进入')
-		// 已经有一套在跑（或正在起）就不再重复起，否则两套采集会同时上行
-		if (audioStarting || capture != null || player != null) {
+		// 播放器已在进页面时建轨并预热到稳态（initPlayer），这里只负责启动采集。
+		// 已经有一套采集在跑（或正在起）就不再重复起，否则两套采集会同时上行。
+		if (audioStarting || capture != null) {
 			console.log('[audio] 已有音频链路，跳过重复启动')
 			return
 		}
 		audioStarting = true
 		try {
-			// 播放器先起，采集后起。
-			// 「先采集」会拿到 -10875（CannotDoInCurrentContext）：session 刚激活，
-			// 只有 input tap、没有 output 连接的 engine 直接 start 会被拒。
-			// 播放器这条路径已经验证稳定（先把 engine 正常跑起来），
-			// 采集再在运行中的 engine 上装 tap，两边都不受影响。
-			// 下行采样率取服务端 hello 回显，裸 PCM 没有容器头，播放器只能按这个值建轨
-			const currentClient = client
-			const downRate = currentClient == null ? PLAY_SAMPLE_RATE : currentClient.downlinkSampleRate
-			const downCh = currentClient == null ? 1 : currentClient.downlinkChannels
-			const newPlayer = new PcmPlayer()
-			console.log('[audio] 调 pcmStartPlayer rate=' + downRate + ' ch=' + downCh)
-			const playerOk = newPlayer.start(downRate, downCh)
-			console.log('[audio] pcmStartPlayer 返回 ' + playerOk)
-			player = playerOk ? newPlayer : null
-			if (!playerOk) {
-				newPlayer.stop()
-				// lastError 本身已经是完整句子，别再拼前缀叠成「失败 失败」
-				setSubtitle(newPlayer.lastError, false)
-				audioStarting = false
-				return
+			// 等进页面时发起的预热跑完（和网络握手并行，这里通常已经结束，
+			// await 立即返回）。确保首句 TTS 到达前 play 瞬态已消耗掉。
+			const warm = playerWarmPromise
+			if (warm != null) {
+				const warmOk = await warm
+				if (!warmOk || hungUp) {
+					audioStarting = false
+					return
+				}
 			}
-			console.log('[audio] 播放器 OK rate=' + downRate)
+			// 播放器复用进页面时预热好的那个，不再新建——新建会重新触发
+			// play() 首次启动的瞬态，正是「首句吞字」的根因。
+			const currentPlayer = player
+			if (currentPlayer == null) {
+				// 预初始化没成功过（极端路径）：现场补一次建轨+预热，保证有可用的播放器
+				console.log('[audio] 播放器缺失，现场补建')
+				const fallback = new PcmPlayer()
+				if (!fallback.start(PLAY_SAMPLE_RATE, 1)) {
+					setSubtitle(fallback.lastError, false)
+					audioStarting = false
+					return
+				}
+				player = fallback
+				await primePlayer(fallback)
+			} else {
+				// 服务端 hello 回显的采样率和预建默认值不同才重建（极少见）。
+				// 重建同样要重新预热，否则瞬态又回来了。
+				const currentClient = client
+				const downRate = currentClient == null ? PLAY_SAMPLE_RATE : currentClient.downlinkSampleRate
+				const downCh = currentClient == null ? 1 : currentClient.downlinkChannels
+				if (downRate !== PLAY_SAMPLE_RATE || downCh !== 1) {
+					console.log('[audio] 采样率与预建不同，重建 ' + downRate + '/' + downCh)
+					currentPlayer.restart(downRate, downCh)
+					await primePlayer(currentPlayer)
+				}
+			}
+			console.log('[audio] 播放器就绪（复用预热实例）')
 
 			silentSeconds = 0
 			silentStep = 0
@@ -387,6 +464,8 @@
 		const currentPlayer = player
 		if (currentPlayer != null) currentPlayer.stop()
 		player = null
+		// 清掉预热任务引用：挂断后若 startAudio 还在等它，不该再拿旧任务去建轨
+		playerWarmPromise = null
 	}
 
 	function startTimer() {
