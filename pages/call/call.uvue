@@ -44,7 +44,7 @@
 
 <script lang="ts" setup>
 	import { XiaozhiClient } from '@/services/xiaozhi.uts'
-	import { PcmCapture, PcmPlayer, requestMicPermission, PLAY_SAMPLE_RATE } from '@/services/pcm-audio.uts'
+	import { PcmCapture, PcmPlayer, PLAY_SAMPLE_RATE } from '@/services/pcm-audio.uts'
 
 	type CallTarget = {
 		name : string
@@ -142,14 +142,6 @@
 
 	function pad2(value : number) : string {
 		return value < 10 ? '0' + value.toString() : value.toString()
-	}
-
-	function delay(ms : number) : Promise<void> {
-		return new Promise<void>((resolve) => {
-			setTimeout(() => {
-				resolve()
-			}, ms)
-		})
 	}
 
 	function loadTarget() : CallTarget | null {
@@ -276,19 +268,6 @@
 		}
 		audioStarting = true
 		try {
-			// 三端统一：先拿权限，再起采集。
-			// iOS 上播放和采集共用同一个 AVAudioSession（.playAndRecord + .voiceChat），
-			// 没有麦克风权限时激活会被系统拒绝，播放器跟着起不来，所以权限必须最先拿。
-			const granted = await requestMicPermission()
-			if (!granted) {
-				setSubtitle('没有录音权限，请到系统设置里允许后再拨', false)
-				audioStarting = false
-				return
-			}
-			console.log('[audio] 权限 OK')
-			// 权限框刚关掉，等一帧再开采集，避免个别机型在弹框动画里初始化失败
-			await delay(120)
-
 			// 播放器先起，采集后起。
 			// 「先采集」会拿到 -10875（CannotDoInCurrentContext）：session 刚激活，
 			// 只有 input tap、没有 output 连接的 engine 直接 start 会被拒。

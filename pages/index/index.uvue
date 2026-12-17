@@ -144,6 +144,8 @@
 </template>
 
 <script lang="ts" setup>
+	import { requestMicPermission } from '@/services/pcm-audio.uts'
+
 	type Teacher = {
 		name : string
 		image : string
@@ -661,7 +663,10 @@
 		return 'slide-card-away'
 	}
 
-	const clickCallBtn = () => {
+	let dialing = false
+
+	const clickCallBtn = async () => {
+		if (dialing) return
 		const teacher = teachers.value[currentIndex.value]
 		if (teacher == null) return
 		// 没填 OTA 地址就不跳转：先弹窗引导去设置，避免进了通话页才发现连不上。
@@ -678,12 +683,25 @@
 			dialogVisible.value = true
 			return
 		}
-		// 通话页要展示的角色信息先落到存储里，比在 URL 上拼参数稳（沙盒路径里全是斜杠）
-		const target : CallTarget = { name: teacher.name, image: teacher.image, mac: teacher.mac, address: teacher.address }
-		uni.setStorageSync(CALL_TARGET_KEY, JSON.stringify(target))
-		uni.navigateTo({
-			url: '/pages/call/call'
-		})
+		dialing = true
+		try {
+			const granted = await requestMicPermission()
+			if (!granted) {
+				uni.showToast({ title: '录音权限是通话必需的', icon: 'none' })
+				return
+			}
+			// 通话页要展示的角色信息先落到存储里，比在 URL 上拼参数稳（沙盒路径里全是斜杠）
+			const target : CallTarget = { name: teacher.name, image: teacher.image, mac: teacher.mac, address: teacher.address }
+			uni.setStorageSync(CALL_TARGET_KEY, JSON.stringify(target))
+			uni.navigateTo({
+				url: '/pages/call/call'
+			})
+		} catch (e) {
+			console.log('[dial] permission check failed: ' + String(e))
+			uni.showToast({ title: '录音权限检查失败，请重试', icon: 'none' })
+		} finally {
+			dialing = false
+		}
 	}
 </script>
 
