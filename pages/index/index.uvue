@@ -289,7 +289,7 @@
 	}
 
 	function finishManager() {
-		currentIndex.value = lastTeacherIndex.value
+		currentIndex.value = 0
 	}
 
 	function persist() {
