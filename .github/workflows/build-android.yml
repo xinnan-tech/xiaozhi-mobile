@@ -105,8 +105,30 @@ jobs:
 
       - name: 登录 DCloud
         run: |
+          set +e
           "$HBX_CLI" user login --username "$DCLOUD_USERNAME" --password "$DCLOUD_PASSWORD"
+          echo "国内站登录退出码 = $?"
+          "$HBX_CLI" user login --username "$DCLOUD_USERNAME" --password "$DCLOUD_PASSWORD" --global true
+          echo "国际站登录退出码 = $?"
           "$HBX_CLI" user info
+          exit 0
+
+      - name: 看日志
+        run: |
+          echo "=== 用户目录 ==="
+          ls -la ~ | head -n 25
+          echo "=== 日志目录 ==="
+          find ~/.config ~/.hbuilderx ~/Library -maxdepth 3 -type d -name 'logs' 2>/dev/null | head
+          for d in ~/.config/HBuilderX/logs ~/.hbuilderx/logs; do
+            if [ -d "$d" ]; then
+              echo "--- $d"
+              find "$d" -type f -name '*.log' | tail -n 6
+              for f in $(find "$d" -type f -name '*.log' | tail -n 4); do
+                echo "===== $f"
+                tail -n 40 "$f"
+              done
+            fi
+          done
 
       - name: 准备 keystore
         run: |
