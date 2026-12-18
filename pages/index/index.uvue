@@ -666,8 +666,35 @@
 			currentIndex.value = teachers.value.length - 1
 			lastTeacherIndex.value = currentIndex.value
 		}
+		// 顺手把其他还没填地址的角色也配上同一个地址：只填空白的，
+		// 已经配过地址的角色（哪怕是别的地址）一律不动。
+		const filled : string[] = []
+		for (let i = 0; i < teachers.value.length; i++) {
+			if (i === editingIndex.value) continue
+			const other = teachers.value[i]
+			const otherAddress = other.address == null ? '' : other.address.trim()
+			if (otherAddress.length > 0) continue
+			// 整条替换而不是改字段：跟上面保存当前角色的方式保持一致
+			teachers.value[i] = { name: other.name, image: other.image, mac: other.mac, address: address }
+			filled.push(other.name)
+		}
 		persist()
 		closeRoleDrawer()
+		if (filled.length > 0) {
+			// 名字太长 toast 显示不下，超过 2 个就报数量
+			const tip = filled.length <= 2 ? filledNames(filled, '、') : ('已同时为其他 ' + filled.length + ' 个角色填入该地址')
+			uni.showToast({ title: tip, icon: 'none' })
+		}
+	}
+
+	// 手动拼名字列表：UTS 的 Array.join 在各端支持不一致，手写更稳
+	function filledNames(names : string[], separator : string) : string {
+		let text = '已同时为 '
+		for (let i = 0; i < names.length; i++) {
+			if (i > 0) text += separator
+			text += names[i]
+		}
+		return text + ' 填入该地址'
 	}
 
 	onMounted(() => {
