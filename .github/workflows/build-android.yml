@@ -12,16 +12,16 @@ permissions:
   contents: write
 
 env:
-  # HBuilder V 版本，升级时只改这一处
-  HBUILDERV_VERSION: '5.39.2026120809'
+  # HBuilderX 版本，升级时只改这一处
+  HBUILDERX_VERSION: '5.39.2026120809'
   ANDROID_PACKAGE_NAME: 'com.xinnan.mobile'
-  HBV_CLI: /Applications/HBuilderV.app/Contents/Resources/app/bin/cli
+  HBX_HOME: /opt/hbx/HBuilderX
+  HBX_CLI: /opt/hbx/HBuilderX/cli
 
 jobs:
   build-android:
     name: 云打包 Android
-    # macos-14 的 arm64 镜像已于 2026-11-02 下线，这里改用 macos-15（arm64，2027-11-29 前可用）
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
       DCLOUD_USERNAME: ${{ secrets.DCLOUD_USERNAME }}
@@ -69,57 +69,37 @@ jobs:
             exit 1
           fi
 
-      - name: 安装 HBuilder V
+      - name: 安装 HBuilderX
         run: |
-          if [ "$(uname -m)" != "arm64" ]; then
-            echo "::error::runner 不是 arm64，下载的 arm64 安装包跑不起来"
+          # full 包带 uni-app x 蒸汽模式的运行时，普通包缺东西
+          curl -fL --retry 3 -o "$RUNNER_TEMP/hbx.tar.gz" \
+            "https://download1.dcloud.net.cn/download/HBuilderX.${HBUILDERX_VERSION}.linux_x64.full.tar.gz"
+          mkdir -p /opt/hbx
+          tar xzf "$RUNNER_TEMP/hbx.tar.gz" -C /opt/hbx
+          if [ ! -x "$HBX_CLI" ]; then
+            echo "::error::在 ${HBX_CLI} 找不到 cli"
             exit 1
           fi
-          dmg="$RUNNER_TEMP/HBuilderV.dmg"
-          mount="$RUNNER_TEMP/hbv-mount"
-          curl -fL --retry 3 -o "$dmg" "https://download1.dcloud.net.cn/hbuilderv/download/HBuilderV.${HBUILDERV_VERSION}.arm64.dmg"
-          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount"
-          cp -R "$mount"/*.app /Applications/
-          hdiutil detach "$mount"
-          xattr -dr com.apple.quarantine /Applications/HBuilderV.app 2>/dev/null || true
-          if [ ! -x "$HBV_CLI" ]; then
-            echo "::error::在 ${HBV_CLI} 找不到 cli"
-            exit 1
-          fi
-          # CI 里没有图形界面，靠无头模式启动（需要 HBuilderX 5.36+）
-          printf '[General]\nHBUILDERX_CLI_HEADLESS=true\n' > /Applications/HBuilderV.app/Contents/MacOS/startup.ini
-
-      - name: 启动 HBuilder V
-        run: |
-          cd "$RUNNER_TEMP"
-          echo "=== MacOS 目录 ==="
-          ls -l /Applications/HBuilderV.app/Contents/MacOS | head -n 20
-          # cli open 会被"缺 uni-app x SDK 扩展"挡住，这里直接拉起进程
-          nohup /Applications/HBuilderV.app/Contents/MacOS/HBuilderV > "$RUNNER_TEMP/hbx.log" 2>&1 &
+          # Linux 版 cli 是无头运行，先把它拉起来
+          "$HBX_CLI" open
+          ready=0
           for i in $(seq 1 60); do
-            if pgrep -f "HBuilderV.app/Contents/MacOS" > /dev/null; then
-              echo "HBuilderV 进程已启动"
+            if "$HBX_CLI" ver > /dev/null 2>&1; then
+              ready=1
               break
             fi
             sleep 2
           done
-          pgrep -lf "HBuilderV.app/Contents/MacOS" || echo "::warning::没有找到 HBuilderV 进程"
-          echo "=== 启动日志 ==="
-          tail -n 30 "$RUNNER_TEMP/hbx.log" || true
-
-      - name: 安装 uni-app x SDK 扩展
-        run: |
-          cd "$RUNNER_TEMP"
-          # uni-app x 项目缺这个扩展，cli 的所有命令都会被拒绝
-          "$HBV_CLI" installPlugin --name dcloud.hbuilderx-uniapp-sdk || echo "::warning::安装扩展的命令返回非零"
-          echo "=== 扩展目录 ==="
-          find /Applications/HBuilderV.app/Contents -maxdepth 4 -type d -name 'dcloud.hbuilderx-uniapp-sdk*' | head -n 5
+          if [ "$ready" -ne 1 ]; then
+            echo "::error::HBuilderX 没能在两分钟内就绪"
+            exit 1
+          fi
+          "$HBX_CLI" ver
 
       - name: 登录 DCloud
         run: |
-          cd "$RUNNER_TEMP"
-          "$HBV_CLI" user login --username "$DCLOUD_USERNAME" --password "$DCLOUD_PASSWORD"
-          "$HBV_CLI" user info
+          "$HBX_CLI" user login --username "$DCLOUD_USERNAME" --password "$DCLOUD_PASSWORD"
+          "$HBX_CLI" user info
 
       - name: 准备 keystore
         run: |
@@ -131,12 +111,13 @@ jobs:
           fi
           echo "KEYSTORE_PATH=${keystore}" >> "$GITHUB_ENV"
           # 证书库密码不对、文件不是 keystore，都会在这里报错，不用等提交打包
-          "$HBV_CLI" pack certAlias --certfile "$keystore" --storepassword "$ANDROID_STORE_PASSWORD"
+          "$HBX_CLI" pack certAlias --certfile "$keystore" --storepassword "$ANDROID_STORE_PASSWORD"
 
       - name: 云打包
         run: |
-          "$HBV_CLI" project open --path "$GITHUB_WORKSPACE"
-          "$HBV_CLI" pack \
+          "$HBX_CLI" project open --path "$GITHUB_WORKSPACE"
+          set +e
+          "$HBX_CLI" pack \
             --project "$GITHUB_WORKSPACE" \
             --platform android \
             --android.packagename "$ANDROID_PACKAGE_NAME" \
@@ -146,6 +127,12 @@ jobs:
             --android.certpassword "$ANDROID_KEY_PASSWORD" \
             --android.storepassword "$ANDROID_STORE_PASSWORD" \
             2>&1 | tee "$RUNNER_TEMP/pack.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -ne 0 ]; then
+            echo "::error::云打包失败，退出码 ${status}"
+            exit "$status"
+          fi
 
       - name: 取回 apk
         env:
@@ -158,15 +145,24 @@ jobs:
 
           apk="$(find_apk)"
           if [ -z "$apk" ]; then
-            # pack 没有把产物下载到项目里：按 ticket 显式下载
+            # 传统打包成功后会打印临时下载地址，直接把它拉下来
+            url=$(grep -oE 'https://[A-Za-z0-9.-]+/build/download/[A-Za-z0-9_-]+' "$RUNNER_TEMP/pack.log" | tail -n 1)
+            if [ -n "$url" ]; then
+              echo "下载地址 = ${url}"
+              curl -fL --retry 3 -o "$RUNNER_TEMP/downloaded.apk" "$url"
+              apk="$RUNNER_TEMP/downloaded.apk"
+            fi
+          fi
+          if [ -z "$apk" ]; then
+            # 异步打包返回 ticket，用它取产物
             ticket=$(sed -n -E 's/.*[Tt]icket["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?([A-Za-z0-9_-]+).*/\1/p' "$RUNNER_TEMP/pack.log" | tail -n 1)
             if [ -z "$ticket" ]; then
-              echo "::error::pack 没有自动下载产物，日志里也找不到 ticket，输出格式和预期不一样"
+              echo "::error::没有找到 apk，日志里也没有下载地址或 ticket"
               exit 1
             fi
             echo "ticket = ${ticket}"
             for attempt in $(seq 1 20); do
-              "$HBV_CLI" pack artifact --project "$GITHUB_WORKSPACE" --ticket "$ticket" || true
+              "$HBX_CLI" pack artifact --project "$GITHUB_WORKSPACE" --ticket "$ticket" || true
               apk="$(find_apk)"
               if [ -n "$apk" ]; then
                 break
@@ -201,9 +197,9 @@ jobs:
             --title "$GITHUB_REF_NAME" \
             --generate-notes
 
-      - name: 关闭 HBuilder V
+      - name: 关闭 HBuilderX
         if: always()
         run: |
-          if [ -x "$HBV_CLI" ]; then
-            "$HBV_CLI" app quit || true
+          if [ -x "$HBX_CLI" ]; then
+            "$HBX_CLI" app quit || true
           fi
