@@ -17,6 +17,9 @@ env:
   ANDROID_PACKAGE_NAME: 'com.xinnan.mobile'
   HBX_HOME: /opt/hbx/HBuilderX
   HBX_CLI: /opt/hbx/HBuilderX/cli
+  # HBuilderX 自带的 OpenSSL 找不到系统证书库，TLS 握手会失败，指到系统的证书上
+  SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
+  SSL_CERT_DIR: /etc/ssl/certs
 
 jobs:
   build-android:
@@ -107,14 +110,23 @@ jobs:
         run: |
           set +e
           "$HBX_CLI" user login --username "$DCLOUD_USERNAME" --password "$DCLOUD_PASSWORD"
-          echo "国内站登录退出码 = $?"
-          "$HBX_CLI" user login --username "$DCLOUD_USERNAME" --password "$DCLOUD_PASSWORD" --global true
-          echo "国际站登录退出码 = $?"
+          status=$?
+          if [ "$status" -ne 0 ]; then
+            echo "国内站登录失败，退出码 ${status}，再试国际站"
+            "$HBX_CLI" user login --username "$DCLOUD_USERNAME" --password "$DCLOUD_PASSWORD" --global true
+            status=$?
+          fi
+          set -e
+          if [ "$status" -ne 0 ]; then
+            echo "::error::DCloud 登录失败，退出码 ${status}"
+            exit "$status"
+          fi
           "$HBX_CLI" user info
-          exit 0
 
       - name: 看日志
         run: |
+          echo "=== 自带 openssl 编译时的证书目录 ==="
+          strings /opt/hbx/HBuilderX/libcrypto.so.1.1 2>/dev/null | grep -i -m3 "OPENSSLDIR" || true
           echo "=== 系统 openssl ==="
           openssl version
           echo "=== 自带 libcrypto 版本 ==="
