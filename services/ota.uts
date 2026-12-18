@@ -1,0 +1,188 @@
+// 小智服务的 OTA 接口客户端。
+// 拨号（XiaozhiClient）和角色设置页的地址校验都走这里，保证两边对同一个地址的判断一致。
+
+const CLIENT_ID = 'xiaozhi-mobile-app'
+// OTA 请求超时：地址填错时最常见的表现是连不上，10 秒足够判定失败
+const OTA_TIMEOUT = 10000
+
+// 只转义 URL query 里真正会出问题的字符：MAC 的冒号、Bearer 的空格、base64 的 +/=
+// 不用 encodeURIComponent 是因为 UTS 里对它的支持不确定，手写更稳
+function encodeParam(value : string) : string {
+	let out = ''
+	let i = 0
+	while (i < value.length) {
+		const ch = value.charAt(i)
+		if (ch === ':') {
+			out += '%3A'
+		} else if (ch === ' ') {
+			out += '%20'
+		} else if (ch === '+') {
+			out += '%2B'
+		} else if (ch === '/') {
+			out += '%2F'
+		} else if (ch === '=') {
+			out += '%3D'
+		} else {
+			out += ch
+		}
+		i++
+	}
+	return out
+}
+
+// 用户手填的地址可能不带协议、末尾带空格，这里统一收拾一下。
+// 空地址原样返回空串，由调用方拦下；不再回退到内置测试地址。
+export function normalizeOtaUrl(value : string) : string {
+	let url = value.trim()
+	if (url.length === 0) return ''
+	if (!url.startsWith('http://') && !url.startsWith('https://')) {
+		url = 'https://' + url
+	}
+	return url
+}
+
+// 设备信息用字符串拼，避免 UTS 里对象序列化的各种坑
+function buildDeviceInfo(deviceId : string) : string {
+	return '{"version":0,"uuid":"","application":{"name":"xiaozhi-mobile","version":"1.0.0","compile_time":"2026-01-01 00:00:00","idf_version":"4.4.3","elf_sha256":"xiaozhi"},"ota":{"label":"xiaozhi-mobile"},"board":{"type":"XiaozhiVoice","ssid":"xiaozhi-mobile","rssi":0,"channel":0,"ip":"0.0.0.0","mac":"' + deviceId + '"},"flash_size":0,"minimum_free_heap_size":0,"mac_address":"' + deviceId + '","chip_model_name":"","chip_info":{"model":0,"cores":0,"revision":0,"features":0},"partition_table":[{"label":"","type":0,"subtype":0,"address":0,"size":0}]}'
+}
+
+function buildSocketUrl(url : string, token : string, deviceId : string) : string {
+	const sep = url.indexOf('?') >= 0 ? '&' : '?'
+	let full = url + sep + 'device-id=' + encodeParam(deviceId) + '&client-id=' + CLIENT_ID
+	if (token.length > 0) {
+		const bearer = token.startsWith('Bearer ') ? token : 'Bearer ' + token
+		full = full + '&authorization=' + encodeParam(bearer)
+	}
+	return full
+}
+
+// 日志用：把响应体压成一行短文本，避免控制台被大段 JSON 刷屏
+function describeData(data : any) : string {
+	let value = ''
+	try {
+		value = JSON.stringify(data)
+	} catch (e) {
+		return '<unserializable>'
+	}
+	if (value.length > 300) return value.substring(0, 300) + '…'
+	return value
+}
+
+// 异常安全取文本：Error、原生异常、普通对象、字符串都能吞，绝不二次抛。
+// 项目里踩过 `(e as Error).message` 的坑：从 uts 插件抛出的异常强转会再抛一次。
+function safeErrorText(e : any, fallback : string) : string {
+	if (e == null) return fallback
+	try {
+		const msg = e.message
+		if (typeof msg === 'string' && msg.length > 0) return msg
+	} catch (err) {
+		// 取不到就走下面的字符串分支
+	}
+	try {
+		const text = '' + e
+		if (text.length > 0) return text
+	} catch (err) {
+		// 连字符串化都失败就用兜底文案
+	}
+	return fallback
+}
+
+// POST OTA 接口，返回服务端返回的原始文本。
+// 失败时 reject，message 直接是可以给用户看的中文原因。
+function postOta(url : string, deviceId : string) : Promise<string> {
+	return new Promise<string>((resolve, reject) => {
+		console.log('[ota] 请求 ' + url)
+		uni.request({
+			url: url,
+			method: 'POST',
+			timeout: OTA_TIMEOUT,
+			header: {
+				'Content-Type': 'application/json',
+				'Device-Id': deviceId,
+				'Client-Id': CLIENT_ID
+			},
+			data: buildDeviceInfo(deviceId),
+			success: (res) => {
+				if (res.statusCode < 200 || res.statusCode >= 300) {
+					console.log('[ota] HTTP ' + res.statusCode + ' body=' + describeData(res.data))
+					reject(new Error('服务端返回 HTTP ' + res.statusCode))
+					return
+				}
+				// res.data 在 App 端可能已经被解析成对象，web 端是字符串，两种都转成文本
+				const raw = res.data
+				let text = ''
+				if (typeof raw === 'string') {
+					text = raw as string
+				} else {
+					text = JSON.stringify(raw)
+				}
+				console.log('[ota] 响应 ' + describeData(text))
+				resolve(text)
+			},
+			fail: (err) => {
+				console.log('[ota] fail ' + err.errMsg + ' code=' + err.errCode)
+				reject(new Error('无法连接到该地址，请检查地址和网络'))
+			}
+		})
+	})
+}
+
+// 从 OTA 响应文本里取 websocket 字段，取不到返回 null。
+// 解析失败、非 JSON、不是对象、字段缺失，全部返回 null。
+function parseOtaWebsocket(text : string) : UTSJSONObject | null {
+	let obj : UTSJSONObject | null = null
+	try {
+		obj = JSON.parseObject(text)
+	} catch (e) {
+		obj = null
+	}
+	if (obj == null) return null
+	return obj.getJSON('websocket')
+}
+
+// 拨号用：请求 OTA 接口，换成完整的 WebSocket 地址。
+// 失败时 reject，message 是可展示给用户的中文原因。
+export function requestOta(url : string, deviceId : string) : Promise<string> {
+	return new Promise<string>((resolve, reject) => {
+		postOta(url, deviceId).then((text : string) => {
+			const ws = parseOtaWebsocket(text)
+			if (ws == null) {
+				reject(new Error('该地址不是有效的 OTA 接口'))
+				return
+			}
+			const wsUrl = ws.getString('url') ?? ''
+			if (wsUrl.length === 0) {
+				reject(new Error('该地址不是有效的 OTA 接口'))
+				return
+			}
+			// 没有 token 的服务端也允许直连
+			const token = ws.getString('token') ?? ''
+			resolve(buildSocketUrl(wsUrl, token, deviceId))
+		}).catch((e : any) => {
+			reject(new Error(safeErrorText(e, 'OTA 请求失败，请检查地址是否正确')))
+		})
+	})
+}
+
+// 设置页校验用：返回空串表示校验通过，非空是给用户看的失败原因。
+// 不用异常表达失败，调用方就不用做异常安全字符串化。
+export function checkOtaAddress(url : string, deviceId : string) : Promise<string> {
+	return new Promise<string>((resolve) => {
+		postOta(url, deviceId).then((text : string) => {
+			const ws = parseOtaWebsocket(text)
+			if (ws == null) {
+				resolve('该地址不是有效的 OTA 接口')
+				return
+			}
+			const wsUrl = ws.getString('url') ?? ''
+			if (wsUrl.length === 0) {
+				resolve('该地址不是有效的 OTA 接口')
+				return
+			}
+			resolve('')
+		}).catch((e : any) => {
+			// postOta 的 reject 里带的是已经整理过的中文原因
+			resolve(safeErrorText(e, '无法连接到该地址，请检查地址和网络'))
+		})
+	})
+}
