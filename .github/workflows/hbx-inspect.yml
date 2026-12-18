@@ -21,39 +21,24 @@ jobs:
           hdiutil detach "$mount"
           xattr -dr com.apple.quarantine /Applications/HBuilderV.app 2>/dev/null || true
 
-      - name: 看 cli 有哪些命令
-        run: |
-          HBV_CLI=/Applications/HBuilderV.app/Contents/Resources/app/bin/cli
-          nohup /Applications/HBuilderV.app/Contents/MacOS/HBuilderV > "$RUNNER_TEMP/hbx.log" 2>&1 &
-          for i in $(seq 1 60); do
-            if ls ~/Library/Application\ Support/HBuilderV/*-main.sock > /dev/null 2>&1; then
-              echo "HBuilder 已就绪"
-              break
-            fi
-            sleep 2
-          done
-          cd "$RUNNER_TEMP"
-          echo "=== cli --help ==="
-          "$HBV_CLI" --help 2>&1 | head -n 80 || true
-          echo "=== cli help ==="
-          "$HBV_CLI" help 2>&1 | head -n 80 || true
-
-      - name: 找扩展下载方式
+      - name: 找报错出处
         run: |
           APP=/Applications/HBuilderV.app/Contents/Resources/app
-          echo "=== hbuilder/download 上下文 ==="
-          grep -ral 'hbuilder/download' "$APP/out" "$APP/extensions" 2>/dev/null | head -n 5
-          for f in $(grep -ral 'hbuilder/download' "$APP/out" "$APP/extensions" 2>/dev/null | head -n 3); do
+          echo "=== 报这个错的文件 ==="
+          grep -ral '未安装 uni-app x' "$APP" 2>/dev/null | head -n 10
+          echo "=== 上下文 ==="
+          for f in $(grep -ral '未安装 uni-app x' "$APP" 2>/dev/null | head -n 4); do
             echo "--- $f"
-            grep -aoh '.\{300\}hbuilder/download.\{400\}' "$f" | head -n 3
+            grep -aoh '.\{150\}未安装 uni-app x.\{250\}' "$f" | head -n 2
           done
-          echo "=== marketplace/plugin/info 上下文 ==="
-          for f in $(grep -ral 'marketplace/plugin' "$APP/out" 2>/dev/null | head -n 3); do
-            echo "--- $f"
-            grep -aoh '.\{300\}marketplace/plugin.\{400\}' "$f" | head -n 3
-          done
-          echo "=== uniapp-sdk 上下文 ==="
-          for f in $(grep -ral 'dcloud.hbuilderx-uniapp-sdk' "$APP/out" "$APP/extensions" 2>/dev/null | head -n 5); do
-            echo "--- $f"
-            grep -aoh '.\{300\}dcloud.hbuilderx-uniapp-sdk.\{400\}' "$f" | head -n 3
-          done
+
+      - name: 看 cli.js
+        run: |
+          APP=/Applications/HBuilderV.app/Contents/Resources/app
+          echo "=== out/cli.js 头部 ==="
+          head -c 2500 "$APP/out/cli.js"
+          echo
+          echo "=== out/cli.js 里 uniapp-sdk ==="
+          grep -aoh '.\{150\}uniapp-sdk.\{250\}' "$APP/out/cli.js" | head -n 5
+          echo "=== out 里的 SDK 扩展目录常量 ==="
+          grep -ral 'uniapp-sdk' "$APP/out" 2>/dev/null | head -n 5
