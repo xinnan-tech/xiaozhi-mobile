@@ -126,6 +126,7 @@ jobs:
             --android.certfile "$KEYSTORE_PATH" \
             --android.certpassword "$ANDROID_KEY_PASSWORD" \
             --android.storepassword "$ANDROID_STORE_PASSWORD" \
+            --ignoreWarnings true \
             2>&1 | tee "$RUNNER_TEMP/pack.log"
           status=${PIPESTATUS[0]}
           set -e
