@@ -1,0 +1,181 @@
+name: Build Android
+
+# 手动触发：只产出 artifact，不发 Release
+# 推送 v* tag：产出 artifact，并把 apk 挂到对应的 Release
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # HBuilder V 版本，升级时只改这一处
+  HBUILDERV_VERSION: '5.39.2026120809'
+  ANDROID_PACKAGE_NAME: 'com.xinnan.mobile'
+  HBV_CLI: /Applications/HBuilderV.app/Contents/Resources/app/bin/cli
+
+jobs:
+  build-android:
+    name: 云打包 Android
+    runs-on: macos-14
+    timeout-minutes: 45
+    env:
+      DCLOUD_USERNAME: ${{ secrets.DCLOUD_USERNAME }}
+      DCLOUD_PASSWORD: ${{ secrets.DCLOUD_PASSWORD }}
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 检查 Secrets
+        run: |
+          missing=0
+          for name in DCLOUD_USERNAME DCLOUD_PASSWORD ANDROID_KEYSTORE_BASE64 ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD ANDROID_STORE_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::缺少 Secret ${name}，请仓库管理员在 Settings → Secrets and variables → Actions 里配置"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: 读取版本号
+        id: version
+        run: |
+          # manifest.json 带注释，不是标准 JSON，用正则取
+          version_name=$(sed -n 's/.*"versionName"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' manifest.json | head -n 1)
+          if [ -z "$version_name" ]; then
+            echo "::error::读不到 manifest.json 里的 versionName"
+            exit 1
+          fi
+          echo "version_name=${version_name}" >> "$GITHUB_OUTPUT"
+          echo "manifest.json versionName = ${version_name}"
+
+      - name: 校验 tag 与版本号一致
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        run: |
+          if [ "$GITHUB_REF_NAME" != "v${VERSION_NAME}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} 与 manifest.json 的 versionName（v${VERSION_NAME}）不一致"
+            exit 1
+          fi
+
+      - name: 安装 HBuilder V
+        run: |
+          if [ "$(uname -m)" != "arm64" ]; then
+            echo "::error::runner 不是 arm64，下载的 arm64 安装包跑不起来"
+            exit 1
+          fi
+          dmg="$RUNNER_TEMP/HBuilderV.dmg"
+          mount="$RUNNER_TEMP/hbv-mount"
+          curl -fL --retry 3 -o "$dmg" "https://download1.dcloud.net.cn/hbuilderv/download/HBuilderV.${HBUILDERV_VERSION}.arm64.dmg"
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount"
+          cp -R "$mount"/*.app /Applications/
+          hdiutil detach "$mount"
+          xattr -dr com.apple.quarantine /Applications/HBuilderV.app 2>/dev/null || true
+          if [ ! -x "$HBV_CLI" ]; then
+            echo "::error::在 ${HBV_CLI} 找不到 cli"
+            exit 1
+          fi
+          "$HBV_CLI" ver
+
+      - name: 登录 DCloud
+        run: |
+          "$HBV_CLI" open
+          "$HBV_CLI" user login --username "$DCLOUD_USERNAME" --password "$DCLOUD_PASSWORD"
+          "$HBV_CLI" user info
+
+      - name: 准备 keystore
+        run: |
+          keystore="$RUNNER_TEMP/release.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | openssl base64 -d -A -out "$keystore"
+          if [ ! -s "$keystore" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 解码后是空文件"
+            exit 1
+          fi
+          echo "KEYSTORE_PATH=${keystore}" >> "$GITHUB_ENV"
+          # 证书库密码不对、文件不是 keystore，都会在这里报错，不用等提交打包
+          "$HBV_CLI" pack certAlias --certfile "$keystore" --storepassword "$ANDROID_STORE_PASSWORD"
+
+      - name: 云打包
+        run: |
+          "$HBV_CLI" project open --path "$GITHUB_WORKSPACE"
+          "$HBV_CLI" pack \
+            --project "$GITHUB_WORKSPACE" \
+            --platform android \
+            --android.packagename "$ANDROID_PACKAGE_NAME" \
+            --android.androidpacktype 0 \
+            --android.certalias "$ANDROID_KEY_ALIAS" \
+            --android.certfile "$KEYSTORE_PATH" \
+            --android.certpassword "$ANDROID_KEY_PASSWORD" \
+            --android.storepassword "$ANDROID_STORE_PASSWORD" \
+            2>&1 | tee "$RUNNER_TEMP/pack.log"
+
+      - name: 取回 apk
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        run: |
+          find_apk() {
+            # unpackage 不存在时 find 会报错，pipefail 下会让整个脚本退出，这里吞掉
+            find "$GITHUB_WORKSPACE/unpackage" -type f -name '*.apk' 2>/dev/null | head -n 1 || true
+          }
+
+          apk="$(find_apk)"
+          if [ -z "$apk" ]; then
+            # pack 没有把产物下载到项目里：按 ticket 显式下载
+            ticket=$(sed -n -E 's/.*[Tt]icket["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?([A-Za-z0-9_-]+).*/\1/p' "$RUNNER_TEMP/pack.log" | tail -n 1)
+            if [ -z "$ticket" ]; then
+              echo "::error::pack 没有自动下载产物，日志里也找不到 ticket，输出格式和预期不一样"
+              exit 1
+            fi
+            echo "ticket = ${ticket}"
+            for attempt in $(seq 1 20); do
+              "$HBV_CLI" pack artifact --project "$GITHUB_WORKSPACE" --ticket "$ticket" || true
+              apk="$(find_apk)"
+              if [ -n "$apk" ]; then
+                break
+              fi
+              echo "产物还没下载（第 ${attempt} 次），30 秒后重试"
+              sleep 30
+            done
+          fi
+
+          if [ -z "$apk" ]; then
+            echo "::error::没有找到 apk"
+            exit 1
+          fi
+          target="$RUNNER_TEMP/xiaozhi-android-v${VERSION_NAME}.apk"
+          cp "$apk" "$target"
+          echo "APK_PATH=${target}" >> "$GITHUB_ENV"
+          ls -lh "$target"
+
+      - name: 上传 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaozhi-android-v${{ steps.version.outputs.version_name }}
+          path: ${{ env.APK_PATH }}
+          if-no-files-found: error
+
+      - name: 发布到 Releases
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$APK_PATH" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes
+
+      - name: 关闭 HBuilder V
+        if: always()
+        run: |
+          if [ -x "$HBV_CLI" ]; then
+            "$HBV_CLI" app quit || true
+          fi
