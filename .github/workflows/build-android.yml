@@ -159,7 +159,13 @@ jobs:
             # 异步打包返回 ticket，用它取产物
             ticket=$(sed -n -E 's/.*[Tt]icket["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?([A-Za-z0-9_-]+).*/\1/p' "$RUNNER_TEMP/pack.log" | tail -n 1)
             if [ -z "$ticket" ]; then
-              echo "::error::没有找到 apk，日志里也没有下载地址或 ticket"
+              # 编译和云端提交是两步：这一步没产物，多半是 DCloud 的每日打包次数用完了
+              # （云端会回 "You have packed many times today"），不是代码问题，隔天再跑即可。
+              if grep -q "packed many times today" "$RUNNER_TEMP/pack.log"; then
+                echo "::error::DCloud 今天的云打包次数用完了，隔天再跑一次就能出包"
+              else
+                echo "::error::没有找到 apk，日志里也没有下载地址或 ticket"
+              fi
               exit 1
             fi
             echo "ticket = ${ticket}"
