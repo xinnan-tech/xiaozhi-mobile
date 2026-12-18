@@ -115,20 +115,19 @@ jobs:
 
       - name: 看日志
         run: |
-          echo "=== 用户目录 ==="
-          ls -la ~ | head -n 25
-          echo "=== 日志目录 ==="
-          find ~/.config ~/.hbuilderx ~/Library -maxdepth 3 -type d -name 'logs' 2>/dev/null | head
-          for d in ~/.config/HBuilderX/logs ~/.hbuilderx/logs; do
-            if [ -d "$d" ]; then
-              echo "--- $d"
-              find "$d" -type f -name '*.log' | tail -n 6
-              for f in $(find "$d" -type f -name '*.log' | tail -n 4); do
-                echo "===== $f"
-                tail -n 40 "$f"
-              done
-            fi
+          echo "=== 代理环境变量 ==="
+          env | grep -i proxy || echo "没有代理环境变量"
+          echo "=== ~/.config ==="
+          ls -la ~/.config
+          echo "=== 最近改动的日志文件 ==="
+          find ~ -maxdepth 7 -name '*.log' -newermt '-30 minutes' 2>/dev/null | head -n 20
+          for f in $(find ~ -maxdepth 7 -name '*.log' -newermt '-30 minutes' 2>/dev/null | head -n 8); do
+            echo "===== $f"
+            tail -n 25 "$f"
           done
+          echo "=== 登录接口实际返回 ==="
+          curl -s -o /dev/null -w 'account.dcloud.net.cn -> %{http_code}\n' --max-time 15 https://account.dcloud.net.cn/oauth2
+          curl -s -o /dev/null -w 'ide.liuyingyong.cn -> %{http_code}\n' --max-time 15 https://ide.liuyingyong.cn/client/http/user/login
 
       - name: 准备 keystore
         run: |
