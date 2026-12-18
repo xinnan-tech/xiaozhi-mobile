@@ -21,20 +21,16 @@ jobs:
           hdiutil detach "$mount"
           xattr -dr com.apple.quarantine /Applications/HBuilderV.app 2>/dev/null || true
 
-      - name: 列内置扩展
+      - name: 抓 URL 与参数
         run: |
           APP=/Applications/HBuilderV.app/Contents/Resources/app
-          ls "$APP/extensions"
-
-      - name: 找下载实现
-        run: |
-          APP=/Applications/HBuilderV.app/Contents/Resources/app
-          echo "=== 命中 hbuilder/download 的文件 ==="
-          grep -ral 'hbuilder/download' "$APP/out" "$APP/extensions" 2>/dev/null
-          echo "=== 上下文 ==="
-          for f in $(grep -ral 'hbuilder/download' "$APP/out" "$APP/extensions" 2>/dev/null); do
-            echo "--- $f"
-            grep -aoh '.\{120\}hbuilder/download.\{180\}' "$f" | head -n 3
-          done
-          echo "=== 谁在用 ext.download ==="
-          grep -ral 'ext\.download' "$APP/out" "$APP/extensions" 2>/dev/null | head -n 10
+          F="$APP/extensions/hbuilderx-uniapp-features/out/extension.js"
+          echo "=== uniapp-features 里的 URL ==="
+          grep -aohE 'https?://[a-zA-Z0-9._/%?=&-]+' "$F" | sort -u | head -n 30
+          echo "=== uniapp-features 里 download 上下文 ==="
+          grep -aoh '.\{100\}hbuilder/download.\{200\}' "$F" | head -n 3
+          echo "=== uniapp-features 里 sdk 相关 ==="
+          grep -aoh '.\{100\}uniapp-sdk.\{200\}' "$F" | head -n 5
+          echo "=== workbench 里 ext.download 上下文 ==="
+          W="$APP/out/vs/workbench/workbench.desktop.main.js"
+          grep -aoh '.\{100\}ext\.download.\{250\}' "$W" | grep -v 'ext.download.url":"http' | head -n 5
