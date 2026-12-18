@@ -9,7 +9,7 @@ env:
 jobs:
   inspect:
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: 下载并解包
         run: |
@@ -21,32 +21,27 @@ jobs:
           hdiutil detach "$mount"
           xattr -dr com.apple.quarantine /Applications/HBuilderV.app 2>/dev/null || true
 
-      - name: 启动应用后试命令
+      - name: 启动应用后装扩展
         run: |
           HBV_CLI=/Applications/HBuilderV.app/Contents/Resources/app/bin/cli
           nohup /Applications/HBuilderV.app/Contents/MacOS/HBuilderV > "$RUNNER_TEMP/hbx.log" 2>&1 &
-          sleep 25
-          echo "=== 用户数据目录 ==="
-          ls -la ~/Library/Application\ Support/HBuilderV/ | head -n 30
-          echo "=== 套接字 ==="
-          find ~/Library/Application\ Support/HBuilderV -maxdepth 2 -type s 2>/dev/null | head
-          find ~/Library/Application\ Support/HBuilderV -maxdepth 2 -name '*.sock' 2>/dev/null | head
-          echo "=== cli ver ==="
+          # 等 socket 出现，说明 HBuilder 已经起来
+          for i in $(seq 1 60); do
+            if ls ~/Library/Application\ Support/HBuilderV/*-main.sock > /dev/null 2>&1; then
+              echo "HBuilder 已就绪（第 ${i} 次检查）"
+              break
+            fi
+            sleep 2
+          done
           cd "$RUNNER_TEMP"
-          "$HBV_CLI" ver; echo "ver exit=$?"
-          echo "=== cli installPlugin ==="
-          "$HBV_CLI" installPlugin --name dcloud.hbuilderx-uniapp-sdk; echo "install exit=$?"
+          echo "=== installPlugin ==="
+          "$HBV_CLI" installPlugin --name dcloud.hbuilderx-uniapp-sdk || echo "install exit=$?"
+          echo "=== 装完再 ver ==="
+          "$HBV_CLI" ver || echo "ver exit=$?"
           echo "=== 扩展目录 ==="
-          find /Applications/HBuilderV.app/Contents/Resources/app/extensions -maxdepth 1 -type d | head -n 20
+          find /Applications/HBuilderV.app/Contents/Resources/app/extensions -maxdepth 1 -type d | head -n 25
           echo "=== 用户目录里的扩展 ==="
           find ~/Library/Application\ Support/HBuilderV -maxdepth 3 -iname '*uniapp*' 2>/dev/null | head -n 10
-
-      - name: 找检查逻辑
-        run: |
-          APP=/Applications/HBuilderV.app/Contents/Resources/app
-          echo "=== out/cli.js 里的 uniapp-sdk ==="
-          grep -o '.\{300\}uniapp-sdk.\{500\}' "$APP/out/cli.js" | head -n 3
-          echo "=== 全 app 搜 SDK 扩展 ==="
-          grep -ral 'SDK 扩展' "$APP" 2>/dev/null | head -n 5
-          echo "=== cli.js 里 installPlugin 附近 ==="
-          grep -o '.\{200\}installPlugin.\{400\}' "$APP/out/cli.js" | head -n 3
+          echo "=== 应用日志尾部 ==="
+          find ~/Library/Application\ Support/HBuilderV/logs -type f 2>/dev/null | head -n 5
+          tail -n 30 ~/Library/Application\ Support/HBuilderV/logs/*.log 2>/dev/null | tail -n 40
