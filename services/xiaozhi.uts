@@ -1,46 +1,10 @@
 import { PLAY_SAMPLE_RATE } from '@/services/pcm-audio.uts'
+import { requestOta, normalizeOtaUrl } from '@/services/ota.uts'
 
-const CLIENT_ID = 'xiaozhi-mobile-app'
 // 心跳：服务端 120s 无语音会断，10s 一次 ping 足够保活
 const PING_INTERVAL = 10000
 // 超过 3 个心跳周期没 pong，判定链路已死
 const PONG_TIMEOUT = 30000
-
-// 只转义 URL query 里真正会出问题的字符：MAC 的冒号、Bearer 的空格、base64 的 +/=
-// 不用 encodeURIComponent 是因为 UTS 里对它的支持不确定，手写更稳
-function encodeParam(value : string) : string {
-	let out = ''
-	let i = 0
-	while (i < value.length) {
-		const ch = value.charAt(i)
-		if (ch === ':') {
-			out += '%3A'
-		} else if (ch === ' ') {
-			out += '%20'
-		} else if (ch === '+') {
-			out += '%2B'
-		} else if (ch === '/') {
-			out += '%2F'
-		} else if (ch === '=') {
-			out += '%3D'
-		} else {
-			out += ch
-		}
-		i++
-	}
-	return out
-}
-
-// 用户手填的地址可能不带协议、末尾带空格，这里统一收拾一下。
-// 空地址原样返回空串，由 connect 抛友好错误引导用户去设置页；不再回退到内置测试地址。
-function normalizeUrl(value : string) : string {
-	let url = value.trim()
-	if (url.length === 0) return ''
-	if (!url.startsWith('http://') && !url.startsWith('https://')) {
-		url = 'https://' + url
-	}
-	return url
-}
 
 export type XiaozhiCallbacks = {
 	onConnected : () => void
@@ -78,7 +42,7 @@ export class XiaozhiClient {
 	// 拨号：先用角色填的 OTA 地址换 WebSocket 地址，再建连；连上后由 onConnected 通知
 	// deviceId 用角色的 MAC，服务端靠它把设备绑到对应的智能体上
 	async connect(otaUrl : string, deviceId : string) : Promise<void> {
-		this.otaUrl = normalizeUrl(otaUrl)
+		this.otaUrl = normalizeOtaUrl(otaUrl)
 		// 没有 OTA 地址就直接拦下，别拿空 URL 去请求然后报一串看不懂的错。
 		// 通话页会捕获这个错误并显示文案，用户回设置页填好再拨即可。
 		if (this.otaUrl.length === 0) {
@@ -93,7 +57,7 @@ export class XiaozhiClient {
 
 		let wsUrl = ''
 		try {
-			wsUrl = await this.requestOta(this.otaUrl)
+			wsUrl = await requestOta(this.otaUrl, this.deviceId)
 		} catch (e) {
 			// 技术细节只进日志；界面统一给可操作的提示，让用户去核对地址
 			console.log('[ota] 请求失败：' + (e as Error).message)
@@ -185,90 +149,6 @@ export class XiaozhiClient {
 	}
 
 	// ---- 内部实现 ----
-
-	// 设备信息用字符串拼，避免 UTS 里对象序列化的各种坑
-	private buildDeviceInfo() : string {
-		const id = this.deviceId
-		return '{"version":0,"uuid":"","application":{"name":"xiaozhi-mobile","version":"1.0.0","compile_time":"2026-01-01 00:00:00","idf_version":"4.4.3","elf_sha256":"xiaozhi"},"ota":{"label":"xiaozhi-mobile"},"board":{"type":"XiaozhiVoice","ssid":"xiaozhi-mobile","rssi":0,"channel":0,"ip":"0.0.0.0","mac":"' + id + '"},"flash_size":0,"minimum_free_heap_size":0,"mac_address":"' + id + '","chip_model_name":"","chip_info":{"model":0,"cores":0,"revision":0,"features":0},"partition_table":[{"label":"","type":0,"subtype":0,"address":0,"size":0}]}'
-	}
-
-	private requestOta(url : string) : Promise<string> {
-		return new Promise<string>((resolve, reject) => {
-			console.log('[ota] 请求 ' + url)
-			uni.request({
-				url: url,
-				method: 'POST',
-				timeout: 10000,
-				header: {
-					'Content-Type': 'application/json',
-					'Device-Id': this.deviceId,
-					'Client-Id': CLIENT_ID
-				},
-				data: this.buildDeviceInfo(),
-				success: (res) => {
-					if (res.statusCode < 200 || res.statusCode >= 300) {
-						console.log('[ota] HTTP ' + res.statusCode + ' body=' + this.describeData(res.data))
-						reject(new Error('OTA 请求失败（' + url + '）：HTTP ' + res.statusCode))
-						return
-					}
-					// res.data 在 App 端可能已经被解析成对象，web 端是字符串，两种都转成文本再解析
-					const raw = res.data
-					let text = ''
-					if (typeof raw === 'string') {
-						text = raw as string
-					} else {
-						text = JSON.stringify(raw)
-					}
-					console.log('[ota] 响应 ' + this.describeData(text))
-					let obj : UTSJSONObject | null = null
-					try {
-						obj = JSON.parseObject(text)
-					} catch (e) {
-						obj = null
-					}
-					const ws = obj == null ? null : obj.getJSON('websocket')
-					if (ws == null) {
-						reject(new Error('OTA 响应解析失败（' + url + '）：' + this.describeData(text)))
-						return
-					}
-					const wsUrl = ws.getString('url') ?? ''
-					const token = ws.getString('token') ?? ''
-					console.log('[ota] ws=' + wsUrl)
-					if (wsUrl.length === 0) {
-						reject(new Error('OTA 响应里没有 WebSocket 地址（' + url + '）'))
-						return
-					}
-					resolve(this.buildSocketUrl(wsUrl, token))
-				},
-				fail: (err) => {
-					console.log('[ota] fail ' + err.errMsg + ' code=' + err.errCode)
-					reject(new Error('OTA 请求失败（' + url + '）：' + err.errMsg))
-				}
-			})
-		})
-	}
-
-	// 日志用：把响应体压成一行短文本，避免控制台被大段 JSON 刷屏
-	private describeData(data : any) : string {
-		let value = ''
-		try {
-			value = JSON.stringify(data)
-		} catch (e) {
-			return '<unserializable>'
-		}
-		if (value.length > 300) return value.substring(0, 300) + '…'
-		return value
-	}
-
-	private buildSocketUrl(url : string, token : string) : string {
-		const sep = url.indexOf('?') >= 0 ? '&' : '?'
-		let full = url + sep + 'device-id=' + encodeParam(this.deviceId) + '&client-id=' + CLIENT_ID
-		if (token.length > 0) {
-			const bearer = token.startsWith('Bearer ') ? token : 'Bearer ' + token
-			full = full + '&authorization=' + encodeParam(bearer)
-		}
-		return full
-	}
 
 	private sendJson(json : string) {
 		const task = this.socket
