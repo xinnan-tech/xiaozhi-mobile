@@ -96,6 +96,13 @@ jobs:
           fi
           "$HBX_CLI" ver
 
+      - name: 检查网络连通性
+        run: |
+          for host in account.dcloud.net.cn ide.liuyingyong.cn service.dcloud.net.cn ext.dcloud.net.cn download1.dcloud.net.cn account.dcloud.io; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://${host}/" || echo "ERR")
+            echo "${host} -> ${code}"
+          done
+
       - name: 登录 DCloud
         run: |
           "$HBX_CLI" user login --username "$DCLOUD_USERNAME" --password "$DCLOUD_PASSWORD"
