@@ -117,17 +117,16 @@ jobs:
         run: |
           echo "=== 代理环境变量 ==="
           env | grep -i proxy || echo "没有代理环境变量"
-          echo "=== ~/.config ==="
-          ls -la ~/.config
-          echo "=== 最近改动的日志文件 ==="
-          find ~ -maxdepth 7 -name '*.log' -newermt '-30 minutes' 2>/dev/null | head -n 20
-          for f in $(find ~ -maxdepth 7 -name '*.log' -newermt '-30 minutes' 2>/dev/null | head -n 8); do
-            echo "===== $f"
-            tail -n 25 "$f"
-          done
-          echo "=== 登录接口实际返回 ==="
-          curl -s -o /dev/null -w 'account.dcloud.net.cn -> %{http_code}\n' --max-time 15 https://account.dcloud.net.cn/oauth2
-          curl -s -o /dev/null -w 'ide.liuyingyong.cn -> %{http_code}\n' --max-time 15 https://ide.liuyingyong.cn/client/http/user/login
+          echo "=== HBuilderX 日志 ==="
+          IDE_LOG="$HOME/.local/share/HBuilder X/.log"
+          if [ -f "$IDE_LOG" ]; then
+            grep -iE "error|fail|network|proxy|login|auth|timeout|certificate|ENOTFOUND|ECONN" "$IDE_LOG" | tail -n 40
+            echo "=== 日志尾部 ==="
+            tail -n 40 "$IDE_LOG"
+          else
+            echo "找不到 ${IDE_LOG}"
+            find "$HOME/.local/share" -maxdepth 3 2>/dev/null | head -n 20
+          fi
 
       - name: 准备 keystore
         run: |
