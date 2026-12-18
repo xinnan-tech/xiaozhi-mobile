@@ -115,18 +115,18 @@ jobs:
 
       - name: 看日志
         run: |
-          echo "=== 代理环境变量 ==="
-          env | grep -i proxy || echo "没有代理环境变量"
-          echo "=== HBuilderX 日志 ==="
-          IDE_LOG="$HOME/.local/share/HBuilder X/.log"
-          if [ -f "$IDE_LOG" ]; then
-            grep -iE "error|fail|network|proxy|login|auth|timeout|certificate|ENOTFOUND|ECONN" "$IDE_LOG" | tail -n 40
-            echo "=== 日志尾部 ==="
-            tail -n 40 "$IDE_LOG"
-          else
-            echo "找不到 ${IDE_LOG}"
-            find "$HOME/.local/share" -maxdepth 3 2>/dev/null | head -n 20
-          fi
+          echo "=== 系统 openssl ==="
+          openssl version
+          echo "=== 自带 libcrypto 版本 ==="
+          strings /opt/hbx/HBuilderX/libcrypto.so.1.1 2>/dev/null | grep -m3 "OpenSSL 1\.1" || true
+          echo "=== 自带 openssl 可执行文件 ==="
+          ls /opt/hbx/HBuilderX/openssl 2>/dev/null | head -n 5
+          echo "=== tls1.2 握手 ==="
+          echo | timeout 20 openssl s_client -connect ide.liuyingyong.cn:443 -tls1_2 2>&1 | grep -E "Protocol|Cipher|Verify return code|subject=|issuer=|error" | head -n 12
+          echo "=== tls1.3 握手 ==="
+          echo | timeout 20 openssl s_client -connect ide.liuyingyong.cn:443 -tls1_3 2>&1 | grep -E "Protocol|Cipher|Verify return code|subject=|issuer=|error" | head -n 12
+          echo "=== 默认握手 ==="
+          echo | timeout 20 openssl s_client -connect ide.liuyingyong.cn:443 2>&1 | grep -E "Protocol|Cipher|Verify return code|subject=|issuer=|error|New," | head -n 12
 
       - name: 准备 keystore
         run: |
