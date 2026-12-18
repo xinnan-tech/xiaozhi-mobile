@@ -197,7 +197,8 @@
 	const addressError = ref('')
 	// 校验中：保存按钮显示「校验中…」并禁用，防止用户连点重复提交
 	const saving = ref(false)
-	// 本次会话已校验通过的地址：同一个地址不重复发请求（改个角色名不用白等一次）
+	// 本次会话已校验通过的「地址+设备」组合，键是 address|mac。
+	// 服务端是按设备(MAC)绑定智能体的，同一个地址换个设备要重新验一次。
 	const validatedAddresses : string[] = []
 
 	// 用户一改动某个字段，就清掉它自己的错误，不用等下次提交
@@ -642,19 +643,33 @@
 			mac = generateMac()
 		}
 		// 地址校验：必须真的从 OTA 接口拿到 websocket 地址才算通过。
-		// 同一个地址本次会话已验证过就跳过网络请求。
-		if (validatedAddresses.indexOf(address) === -1) {
+		// 三种情况不用发请求：地址没改过、这个地址配这个设备已经验过了、本次会话里刚验过。
+		const storedAddress = editingIndex.value >= 0 && editingIndex.value < teachers.value.length
+			? (teachers.value[editingIndex.value].address == null ? '' : teachers.value[editingIndex.value].address.trim())
+			: ''
+		const addressChanged = address !== storedAddress
+		const cacheKey = address + '|' + mac
+		if (addressChanged && validatedAddresses.indexOf(cacheKey) === -1) {
 			saving.value = true
 			uni.showLoading({ title: '正在校验 OTA 地址…', mask: true })
-			const problem = await checkOtaAddress(address, mac)
-			uni.hideLoading()
-			saving.value = false
+			let problem = ''
+			try {
+				problem = await checkOtaAddress(address, mac)
+			} catch (e) {
+				// checkOtaAddress 设计上不抛异常，这里兜一层，别让异常把保存流程打断
+				problem = '校验失败，请重试'
+			} finally {
+				uni.hideLoading()
+				saving.value = false
+			}
+			// 校验期间用户可能按返回键把抽屉关了：这时别偷偷把角色存下来
+			if (!roleDrawerOpen.value) return
 			if (problem.length > 0) {
 				// 校验不通过：当前角色不保存，其他角色也不写地址
 				addressError.value = problem
 				return
 			}
-			validatedAddresses.push(address)
+			validatedAddresses.push(cacheKey)
 		}
 		const image = avatarOptions.value[selectedAvatarIndex.value]
 		if (editingIndex.value >= 0 && editingIndex.value < teachers.value.length) {
@@ -681,20 +696,25 @@
 		persist()
 		closeRoleDrawer()
 		if (filled.length > 0) {
-			// 名字太长 toast 显示不下，超过 2 个就报数量
-			const tip = filled.length <= 2 ? filledNames(filled, '、') : ('已同时为其他 ' + filled.length + ' 个角色填入该地址')
-			uni.showToast({ title: tip, icon: 'none' })
+			uni.showToast({ title: filledTip(filled), icon: 'none' })
 		}
 	}
 
-	// 手动拼名字列表：UTS 的 Array.join 在各端支持不一致，手写更稳
-	function filledNames(names : string[], separator : string) : string {
+	// 批量填充的提示语：角色名太长 toast 显示不下，超过 20 个字就只报数量
+	function filledTip(names : string[]) : string {
+		if (names.length === 1) {
+			const one = '已为 ' + names[0] + ' 填入该地址'
+			return one.length <= 20 ? one : '已为 1 个角色填入该地址'
+		}
+		if (names.length >= 3) return '已同时为其他 ' + names.length + ' 个角色填入该地址'
+		// 手动拼名字列表：UTS 的 Array.join 在各端支持不一致，手写更稳
 		let text = '已同时为 '
 		for (let i = 0; i < names.length; i++) {
-			if (i > 0) text += separator
+			if (i > 0) text += '、'
 			text += names[i]
 		}
-		return text + ' 填入该地址'
+		text += ' 填入该地址'
+		return text.length <= 20 ? text : ('已同时为 ' + names.length + ' 个角色填入该地址')
 	}
 
 	onMounted(() => {

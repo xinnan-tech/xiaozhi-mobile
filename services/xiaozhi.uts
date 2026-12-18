@@ -1,5 +1,5 @@
 import { PLAY_SAMPLE_RATE } from '@/services/pcm-audio.uts'
-import { requestOta, normalizeOtaUrl } from '@/services/ota.uts'
+import { requestOta, normalizeOtaUrl, safeErrorText } from '@/services/ota.uts'
 
 // 心跳：服务端 120s 无语音会断，10s 一次 ping 足够保活
 const PING_INTERVAL = 10000
@@ -60,7 +60,8 @@ export class XiaozhiClient {
 			wsUrl = await requestOta(this.otaUrl, this.deviceId)
 		} catch (e) {
 			// 技术细节只进日志；界面统一给可操作的提示，让用户去核对地址
-			console.log('[ota] 请求失败：' + (e as Error).message)
+			// 不用 (e as Error).message：原生异常强转会再抛一次，是项目里踩过的坑
+			console.log('[ota] 请求失败：' + safeErrorText(e, '未知错误'))
 			throw new Error('OTA请求失败，请检查OTA地址是否正确')
 		}
 
