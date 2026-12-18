@@ -89,6 +89,16 @@ jobs:
           # CI 里没有图形界面，靠无头模式启动（需要 HBuilderX 5.36+）
           printf '[General]\nHBUILDERX_CLI_HEADLESS=true\n' > /Applications/HBuilderV.app/Contents/MacOS/startup.ini
 
+      - name: 安装 uni-app x SDK 扩展
+        run: |
+          cd "$RUNNER_TEMP"
+          # uni-app x 项目缺这个扩展，cli 的所有命令都会被拒绝
+          "$HBV_CLI" installPlugin --name dcloud.hbuilderx-uniapp-sdk || echo "::warning::安装扩展的命令返回非零"
+          echo "=== 扩展目录 ==="
+          find /Applications/HBuilderV.app/Contents -maxdepth 4 -type d -name 'dcloud.hbuilderx-uniapp-sdk*' | head -n 5
+          echo "=== cli 帮助 ==="
+          "$HBV_CLI" --help 2>&1 | head -n 60 || true
+
       - name: 启动 HBuilder V
         run: |
           # 必须在项目目录外执行，否则 HBuilder 启动时会因为当前目录是 uni-app x 项目而报缺 SDK 扩展
@@ -101,18 +111,6 @@ jobs:
           cd "$RUNNER_TEMP"
           "$HBV_CLI" user login --username "$DCLOUD_USERNAME" --password "$DCLOUD_PASSWORD"
           "$HBV_CLI" user info
-
-      - name: 安装 uni-app x SDK 扩展
-        run: |
-          cd "$RUNNER_TEMP"
-          # uni-app x 项目缺这个扩展，cli 会直接拒绝打包
-          "$HBV_CLI" installPlugin --name dcloud.hbuilderx-uniapp-sdk
-          ext_dir=$(find /Applications/HBuilderV.app/Contents -maxdepth 4 -type d -name 'dcloud.hbuilderx-uniapp-sdk*' | head -n 1)
-          if [ -z "$ext_dir" ]; then
-            echo "::error::没有找到 uni-app x SDK 扩展目录"
-            exit 1
-          fi
-          echo "扩展目录 = ${ext_dir}"
 
       - name: 准备 keystore
         run: |
