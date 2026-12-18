@@ -21,24 +21,34 @@ jobs:
           hdiutil detach "$mount"
           xattr -dr com.apple.quarantine /Applications/HBuilderV.app 2>/dev/null || true
 
-      - name: 找报错出处
+      - name: 看 bin 与 product.json
         run: |
           APP=/Applications/HBuilderV.app/Contents/Resources/app
-          echo "=== 报这个错的文件 ==="
-          grep -ral '未安装 uni-app x' "$APP" 2>/dev/null | head -n 10
-          echo "=== 上下文 ==="
-          for f in $(grep -ral '未安装 uni-app x' "$APP" 2>/dev/null | head -n 4); do
-            echo "--- $f"
-            grep -aoh '.\{150\}未安装 uni-app x.\{250\}' "$f" | head -n 2
-          done
+          echo "=== bin ==="
+          ls -l "$APP/bin"
+          echo "=== product.json ==="
+          head -c 3000 "$APP/product.json"
 
-      - name: 看 cli.js
+      - name: 找扩展下载地址
         run: |
           APP=/Applications/HBuilderV.app/Contents/Resources/app
-          echo "=== out/cli.js 头部 ==="
-          head -c 2500 "$APP/out/cli.js"
-          echo
-          echo "=== out/cli.js 里 uniapp-sdk ==="
-          grep -aoh '.\{150\}uniapp-sdk.\{250\}' "$APP/out/cli.js" | head -n 5
-          echo "=== out 里的 SDK 扩展目录常量 ==="
-          grep -ral 'uniapp-sdk' "$APP/out" 2>/dev/null | head -n 5
+          echo "=== hbuilder/download 上下文 ==="
+          for f in "$APP/out/vs/workbench/workbench.desktop.main.js" "$APP/extensions/hbuilderx-uniapp-features/out/extension.js"; do
+            echo "--- $f"
+            grep -aoh '.\{150\}hbuilder/download.\{150\}' "$f" | head -n 4
+          done
+          echo "=== marketplace 配置 ==="
+          grep -aoh '.\{100\}extensionGallery.\{200\}' "$APP/product.json" | head -n 3
+          grep -aoh '.\{100\}marketplace.\{200\}' "$APP/product.json" | head -n 3
+
+      - name: 试装扩展
+        run: |
+          APP=/Applications/HBuilderV.app/Contents/Resources/app
+          cd "$RUNNER_TEMP"
+          echo "=== code --list-extensions ==="
+          ELECTRON_RUN_AS_NODE=1 /Applications/HBuilderV.app/Contents/MacOS/HBuilderV "$APP/out/cli.js" --list-extensions 2>&1 | head -n 20 || true
+          echo "=== 装扩展 ==="
+          ELECTRON_RUN_AS_NODE=1 /Applications/HBuilderV.app/Contents/MacOS/HBuilderV "$APP/out/cli.js" --install-extension dcloud.hbuilderx-uniapp-sdk --force 2>&1 | head -n 30 || true
+          echo "=== 装完看目录 ==="
+          ls "$APP/extensions" | grep -i uniapp | head
+          ls ~/Library/Application\ Support/HBuilderV/extensions 2>/dev/null | head
