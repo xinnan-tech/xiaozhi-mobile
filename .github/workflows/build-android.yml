@@ -89,6 +89,24 @@ jobs:
           # CI 里没有图形界面，靠无头模式启动（需要 HBuilderX 5.36+）
           printf '[General]\nHBUILDERX_CLI_HEADLESS=true\n' > /Applications/HBuilderV.app/Contents/MacOS/startup.ini
 
+      - name: 启动 HBuilder V
+        run: |
+          cd "$RUNNER_TEMP"
+          echo "=== MacOS 目录 ==="
+          ls -l /Applications/HBuilderV.app/Contents/MacOS | head -n 20
+          # cli open 会被"缺 uni-app x SDK 扩展"挡住，这里直接拉起进程
+          nohup /Applications/HBuilderV.app/Contents/MacOS/HBuilderV > "$RUNNER_TEMP/hbx.log" 2>&1 &
+          for i in $(seq 1 60); do
+            if pgrep -f "HBuilderV.app/Contents/MacOS" > /dev/null; then
+              echo "HBuilderV 进程已启动"
+              break
+            fi
+            sleep 2
+          done
+          pgrep -lf "HBuilderV.app/Contents/MacOS" || echo "::warning::没有找到 HBuilderV 进程"
+          echo "=== 启动日志 ==="
+          tail -n 30 "$RUNNER_TEMP/hbx.log" || true
+
       - name: 安装 uni-app x SDK 扩展
         run: |
           cd "$RUNNER_TEMP"
@@ -96,15 +114,6 @@ jobs:
           "$HBV_CLI" installPlugin --name dcloud.hbuilderx-uniapp-sdk || echo "::warning::安装扩展的命令返回非零"
           echo "=== 扩展目录 ==="
           find /Applications/HBuilderV.app/Contents -maxdepth 4 -type d -name 'dcloud.hbuilderx-uniapp-sdk*' | head -n 5
-          echo "=== cli 帮助 ==="
-          "$HBV_CLI" --help 2>&1 | head -n 60 || true
-
-      - name: 启动 HBuilder V
-        run: |
-          # 必须在项目目录外执行，否则 HBuilder 启动时会因为当前目录是 uni-app x 项目而报缺 SDK 扩展
-          cd "$RUNNER_TEMP"
-          "$HBV_CLI" open || echo "::warning::启动 HBuilder V 失败，先继续装扩展"
-          "$HBV_CLI" ver || echo "::warning::cli ver 失败"
 
       - name: 登录 DCloud
         run: |
