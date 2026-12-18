@@ -150,7 +150,8 @@ jobs:
             url=$(grep -oE 'https://[A-Za-z0-9.-]+/build/download/[A-Za-z0-9_-]+' "$RUNNER_TEMP/pack.log" | tail -n 1)
             if [ -n "$url" ]; then
               echo "下载地址 = ${url}"
-              curl -fL --retry 3 -o "$RUNNER_TEMP/downloaded.apk" "$url"
+              # 这个地址跳到 CDN，走 HTTP/2 会中途断流，强制用 HTTP/1.1
+              curl -fL --http1.1 --retry 3 -o "$RUNNER_TEMP/downloaded.apk" "$url"
               apk="$RUNNER_TEMP/downloaded.apk"
             fi
           fi
