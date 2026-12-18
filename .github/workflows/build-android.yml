@@ -20,6 +20,7 @@ env:
   # HBuilderX 自带的 OpenSSL 找不到系统证书库，TLS 握手会失败，指到系统的证书上
   SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
   SSL_CERT_DIR: /etc/ssl/certs
+  OPENSSL_CONF: /opt/hbx/openssl.cnf
 
 jobs:
   build-android:
@@ -83,6 +84,24 @@ jobs:
             echo "::error::在 ${HBX_CLI} 找不到 cli"
             exit 1
           fi
+          # HBuilderX 自带的是 OpenSSL 1.1.1，它的 TLS 1.3 握手在服务器端会失败，
+          # 用配置把最高协议压到 TLS 1.2，并把证书库指到系统的那份
+          printf '%s\n' \
+            'openssl_conf = default_conf' \
+            '' \
+            '[default_conf]' \
+            'ssl_conf = ssl_sect' \
+            '' \
+            '[ssl_sect]' \
+            'system_default = system_default_sect' \
+            '' \
+            '[system_default_sect]' \
+            'MaxProtocol = TLSv1.2' > /opt/hbx/openssl.cnf
+          # 自带 OpenSSL 的编译期证书目录多半是 /usr/local/ssl，指一下
+          if [ ! -e /usr/local/ssl/certs ]; then
+            mkdir -p /usr/local/ssl
+            ln -sfn /etc/ssl/certs /usr/local/ssl/certs
+          fi
           # Linux 版 cli 是无头运行，先把它拉起来
           "$HBX_CLI" open
           ready=0
@@ -123,22 +142,19 @@ jobs:
           fi
           "$HBX_CLI" user info
 
-      - name: 看日志
+      - name: 排查日志
+        if: always()
         run: |
-          echo "=== 自带 openssl 编译时的证书目录 ==="
-          strings /opt/hbx/HBuilderX/libcrypto.so.1.1 2>/dev/null | grep -i -m3 "OPENSSLDIR" || true
-          echo "=== 系统 openssl ==="
-          openssl version
-          echo "=== 自带 libcrypto 版本 ==="
-          strings /opt/hbx/HBuilderX/libcrypto.so.1.1 2>/dev/null | grep -m3 "OpenSSL 1\.1" || true
-          echo "=== 自带 openssl 可执行文件 ==="
-          ls /opt/hbx/HBuilderX/openssl 2>/dev/null | head -n 5
-          echo "=== tls1.2 握手 ==="
-          echo | timeout 20 openssl s_client -connect ide.liuyingyong.cn:443 -tls1_2 2>&1 | grep -E "Protocol|Cipher|Verify return code|subject=|issuer=|error" | head -n 12
-          echo "=== tls1.3 握手 ==="
-          echo | timeout 20 openssl s_client -connect ide.liuyingyong.cn:443 -tls1_3 2>&1 | grep -E "Protocol|Cipher|Verify return code|subject=|issuer=|error" | head -n 12
-          echo "=== 默认握手 ==="
-          echo | timeout 20 openssl s_client -connect ide.liuyingyong.cn:443 2>&1 | grep -E "Protocol|Cipher|Verify return code|subject=|issuer=|error|New," | head -n 12
+          echo "=== 自带 libcrypto 的编译信息 ==="
+          strings /opt/hbx/HBuilderX/libcrypto.so.1.1 2>/dev/null | grep -i -m2 "OPENSSLDIR" || true
+          strings /opt/hbx/HBuilderX/libcrypto.so.1.1 2>/dev/null | grep -m2 "OpenSSL 1\.1" || true
+          echo "=== /usr/local/ssl ==="
+          ls -la /usr/local/ssl 2>/dev/null || echo "没有 /usr/local/ssl"
+          echo "=== IDE 日志里的错误 ==="
+          IDE_LOG="$HOME/.local/share/HBuilder X/.log"
+          if [ -f "$IDE_LOG" ]; then
+            grep -iE "ssl|handshake|certificate|Network connection" "$IDE_LOG" | tail -n 25
+          fi
 
       - name: 准备 keystore
         run: |
