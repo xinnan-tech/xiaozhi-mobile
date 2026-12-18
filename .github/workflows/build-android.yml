@@ -15,17 +15,12 @@ env:
   # HBuilderX 版本，升级时只改这一处
   HBUILDERX_VERSION: '5.39.2026120809'
   ANDROID_PACKAGE_NAME: 'com.xinnan.mobile'
-  HBX_HOME: /opt/hbx/HBuilderX
-  HBX_CLI: /opt/hbx/HBuilderX/cli
-  # HBuilderX 自带的 OpenSSL 找不到系统证书库，TLS 握手会失败，指到系统的证书上
-  SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
-  SSL_CERT_DIR: /etc/ssl/certs
-  OPENSSL_CONF: /opt/hbx/openssl.cnf
+  HBV_CLI: /Applications/HBuilderX.app/Contents/MacOS/cli
 
 jobs:
   build-android:
     name: 云打包 Android
-    runs-on: ubuntu-latest
+    runs-on: macos-15
     timeout-minutes: 45
     env:
       DCLOUD_USERNAME: ${{ secrets.DCLOUD_USERNAME }}
@@ -75,43 +70,21 @@ jobs:
 
       - name: 安装 HBuilderX
         run: |
-          # full 包带 uni-app x 蒸汽模式的运行时，普通包缺东西
-          curl -fL --retry 3 -o "$RUNNER_TEMP/hbx.tar.gz" \
-            "https://download1.dcloud.net.cn/download/HBuilderX.${HBUILDERX_VERSION}.linux_x64.full.tar.gz"
-          mkdir -p /opt/hbx
-          tar xzf "$RUNNER_TEMP/hbx.tar.gz" -C /opt/hbx
-          if [ ! -x "$HBX_CLI" ]; then
-            echo "::error::在 ${HBX_CLI} 找不到 cli"
+          curl -fL --retry 3 -o "$RUNNER_TEMP/hbx.dmg" \
+            "https://download1.dcloud.net.cn/download/HBuilderX.${HBUILDERX_VERSION}.arm64.dmg"
+          hdiutil attach "$RUNNER_TEMP/hbx.dmg" -nobrowse -readonly -mountpoint "$RUNNER_TEMP/hbx-mount"
+          cp -R "$RUNNER_TEMP/hbx-mount"/*.app /Applications/
+          hdiutil detach "$RUNNER_TEMP/hbx-mount"
+          xattr -dr com.apple.quarantine /Applications/HBuilderX.app 2>/dev/null || true
+          if [ ! -x "$HBV_CLI" ]; then
+            echo "::error::在 ${HBV_CLI} 找不到 cli"
             exit 1
           fi
-          # HBuilderX 自带的是 OpenSSL 1.1.1，它的 TLS 1.3 握手在服务器端会失败，
-          # 用配置把最高协议压到 TLS 1.2，并把证书库指到系统的那份
-          printf '%s\n' \
-            'openssl_conf = default_conf' \
-            '' \
-            '[default_conf]' \
-            'ssl_conf = ssl_sect' \
-            '' \
-            '[ssl_sect]' \
-            'system_default = system_default_sect' \
-            '' \
-            '[system_default_sect]' \
-            'MaxProtocol = TLSv1.2' > /opt/hbx/openssl.cnf
-          # 自带 OpenSSL 编译期写死了 /opt/openssl-1.1.1，把证书库放到那个位置
-          sudo mkdir -p /opt/openssl-1.1.1
-          sudo ln -sfn /etc/ssl/certs /opt/openssl-1.1.1/certs
-          sudo ln -sfn /etc/ssl/certs/ca-certificates.crt /opt/openssl-1.1.1/cert.pem
-          sudo cp /opt/hbx/openssl.cnf /opt/openssl-1.1.1/openssl.cnf
-          # Qt 不像 curl 那样在 IPv6 不可用时回退到 IPv4，
-          # 这里让域名解析优先给 IPv4，再不行就直接关掉 IPv6
-          sudo sh -c 'printf "precedence ::ffff:0:0/96  100\n" >> /etc/gai.conf'
-          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 > /dev/null 2>&1 || true
-          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1 > /dev/null 2>&1 || true
-          # Linux 版 cli 是无头运行，先把它拉起来
-          "$HBX_CLI" open
+          # 把 HBuilderX 拉起来，cli 才能用
+          "$HBV_CLI" open
           ready=0
           for i in $(seq 1 60); do
-            if "$HBX_CLI" ver > /dev/null 2>&1; then
+            if "$HBV_CLI" ver > /dev/null 2>&1; then
               ready=1
               break
             fi
@@ -121,55 +94,12 @@ jobs:
             echo "::error::HBuilderX 没能在两分钟内就绪"
             exit 1
           fi
-          "$HBX_CLI" ver
-
-      - name: 检查网络连通性
-        run: |
-          for host in account.dcloud.net.cn ide.liuyingyong.cn service.dcloud.net.cn ext.dcloud.net.cn download1.dcloud.net.cn account.dcloud.io; do
-            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://${host}/" || echo "ERR")
-            echo "${host} -> ${code}"
-          done
+          "$HBV_CLI" ver
 
       - name: 登录 DCloud
         run: |
-          set +e
-          "$HBX_CLI" user login --username "$DCLOUD_USERNAME" --password "$DCLOUD_PASSWORD"
-          status=$?
-          if [ "$status" -ne 0 ]; then
-            echo "国内站登录失败，退出码 ${status}，再试国际站"
-            "$HBX_CLI" user login --username "$DCLOUD_USERNAME" --password "$DCLOUD_PASSWORD" --global true
-            status=$?
-          fi
-          set -e
-          if [ "$status" -ne 0 ]; then
-            echo "::error::DCloud 登录失败，退出码 ${status}"
-            exit "$status"
-          fi
-          "$HBX_CLI" user info
-
-      - name: 排查日志
-        if: always()
-        run: |
-          echo "=== 自带 libcrypto 的编译信息 ==="
-          strings /opt/hbx/HBuilderX/libcrypto.so.1.1 2>/dev/null | grep -i -m2 "OPENSSLDIR" || true
-          strings /opt/hbx/HBuilderX/libcrypto.so.1.1 2>/dev/null | grep -m2 "OpenSSL 1\.1" || true
-          echo "=== /opt/openssl-1.1.1 ==="
-          ls -la /opt/openssl-1.1.1 2>/dev/null || echo "没有 /opt/openssl-1.1.1"
-          echo "=== IDE 进程继承到的环境变量 ==="
-          pid=$(pgrep -f 'HBuilderX' | head -n 1)
-          if [ -n "$pid" ]; then
-            tr '\0' '\n' < "/proc/${pid}/environ" | grep -iE "ssl|openssl" || echo "没有继承到证书相关变量"
-          fi
-          echo "=== 域名解析结果 ==="
-          getent ahosts ide.liuyingyong.cn | head -n 6
-          echo "=== ipv4 / ipv6 连通性 ==="
-          curl -4 -s -o /dev/null -w 'ipv4 -> %{http_code} %{time_total}s\n' --max-time 15 https://ide.liuyingyong.cn/
-          curl -6 -s -o /dev/null -w 'ipv6 -> %{http_code} %{time_total}s\n' --max-time 15 https://ide.liuyingyong.cn/ || echo "ipv6 不通"
-          echo "=== IDE 日志里的错误 ==="
-          IDE_LOG="$HOME/.local/share/HBuilder X/.log"
-          if [ -f "$IDE_LOG" ]; then
-            grep -iE "ssl|handshake|certificate|Network connection" "$IDE_LOG" | tail -n 25
-          fi
+          "$HBV_CLI" user login --username "$DCLOUD_USERNAME" --password "$DCLOUD_PASSWORD"
+          "$HBV_CLI" user info
 
       - name: 准备 keystore
         run: |
@@ -181,13 +111,13 @@ jobs:
           fi
           echo "KEYSTORE_PATH=${keystore}" >> "$GITHUB_ENV"
           # 证书库密码不对、文件不是 keystore，都会在这里报错，不用等提交打包
-          "$HBX_CLI" pack certAlias --certfile "$keystore" --storepassword "$ANDROID_STORE_PASSWORD"
+          "$HBV_CLI" pack certAlias --certfile "$keystore" --storepassword "$ANDROID_STORE_PASSWORD"
 
       - name: 云打包
         run: |
-          "$HBX_CLI" project open --path "$GITHUB_WORKSPACE"
+          "$HBV_CLI" project open --path "$GITHUB_WORKSPACE"
           set +e
-          "$HBX_CLI" pack \
+          "$HBV_CLI" pack \
             --project "$GITHUB_WORKSPACE" \
             --platform android \
             --android.packagename "$ANDROID_PACKAGE_NAME" \
@@ -232,7 +162,7 @@ jobs:
             fi
             echo "ticket = ${ticket}"
             for attempt in $(seq 1 20); do
-              "$HBX_CLI" pack artifact --project "$GITHUB_WORKSPACE" --ticket "$ticket" || true
+              "$HBV_CLI" pack artifact --project "$GITHUB_WORKSPACE" --ticket "$ticket" || true
               apk="$(find_apk)"
               if [ -n "$apk" ]; then
                 break
@@ -270,6 +200,6 @@ jobs:
       - name: 关闭 HBuilderX
         if: always()
         run: |
-          if [ -x "$HBX_CLI" ]; then
-            "$HBX_CLI" app quit || true
+          if [ -x "$HBV_CLI" ]; then
+            "$HBV_CLI" app quit || true
           fi
