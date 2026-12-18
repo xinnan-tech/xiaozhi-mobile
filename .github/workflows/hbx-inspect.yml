@@ -21,34 +21,12 @@ jobs:
           hdiutil detach "$mount"
           xattr -dr com.apple.quarantine /Applications/HBuilderV.app 2>/dev/null || true
 
-      - name: 看 bin 与 product.json
+      - name: 找市场接口参数
         run: |
-          APP=/Applications/HBuilderV.app/Contents/Resources/app
-          echo "=== bin ==="
-          ls -l "$APP/bin"
-          echo "=== product.json ==="
-          head -c 3000 "$APP/product.json"
-
-      - name: 找扩展下载地址
-        run: |
-          APP=/Applications/HBuilderV.app/Contents/Resources/app
-          echo "=== hbuilder/download 上下文 ==="
-          for f in "$APP/out/vs/workbench/workbench.desktop.main.js" "$APP/extensions/hbuilderx-uniapp-features/out/extension.js"; do
-            echo "--- $f"
-            grep -aoh '.\{150\}hbuilder/download.\{150\}' "$f" | head -n 4
-          done
-          echo "=== marketplace 配置 ==="
-          grep -aoh '.\{100\}extensionGallery.\{200\}' "$APP/product.json" | head -n 3
-          grep -aoh '.\{100\}marketplace.\{200\}' "$APP/product.json" | head -n 3
-
-      - name: 试装扩展
-        run: |
-          APP=/Applications/HBuilderV.app/Contents/Resources/app
-          cd "$RUNNER_TEMP"
-          echo "=== code --list-extensions ==="
-          ELECTRON_RUN_AS_NODE=1 /Applications/HBuilderV.app/Contents/MacOS/HBuilderV "$APP/out/cli.js" --list-extensions 2>&1 | head -n 20 || true
-          echo "=== 装扩展 ==="
-          ELECTRON_RUN_AS_NODE=1 /Applications/HBuilderV.app/Contents/MacOS/HBuilderV "$APP/out/cli.js" --install-extension dcloud.hbuilderx-uniapp-sdk --force 2>&1 | head -n 30 || true
-          echo "=== 装完看目录 ==="
-          ls "$APP/extensions" | grep -i uniapp | head
-          ls ~/Library/Application\ Support/HBuilderV/extensions 2>/dev/null | head
+          W=/Applications/HBuilderV.app/Contents/Resources/app/out/vs/workbench/workbench.desktop.main.js
+          echo "=== plugin.info.url 用法 ==="
+          grep -aoh '.\{200\}plugin.info.url.\{200\}' "$W" | head -n 4
+          echo "=== pluginId 附近 ==="
+          grep -aoh '.\{200\}pluginId.\{200\}' "$W" | head -n 6
+          echo "=== download.url 用法 ==="
+          grep -aoh '.\{200\}download.url.\{200\}' "$W" | grep -v 'marketplace' | head -n 6
