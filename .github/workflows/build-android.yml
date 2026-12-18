@@ -102,6 +102,11 @@ jobs:
           sudo ln -sfn /etc/ssl/certs /opt/openssl-1.1.1/certs
           sudo ln -sfn /etc/ssl/certs/ca-certificates.crt /opt/openssl-1.1.1/cert.pem
           sudo cp /opt/hbx/openssl.cnf /opt/openssl-1.1.1/openssl.cnf
+          # Qt 不像 curl 那样在 IPv6 不可用时回退到 IPv4，
+          # 这里让域名解析优先给 IPv4，再不行就直接关掉 IPv6
+          sudo sh -c 'printf "precedence ::ffff:0:0/96  100\n" >> /etc/gai.conf'
+          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 > /dev/null 2>&1 || true
+          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1 > /dev/null 2>&1 || true
           # Linux 版 cli 是无头运行，先把它拉起来
           "$HBX_CLI" open
           ready=0
@@ -155,6 +160,11 @@ jobs:
           if [ -n "$pid" ]; then
             tr '\0' '\n' < "/proc/${pid}/environ" | grep -iE "ssl|openssl" || echo "没有继承到证书相关变量"
           fi
+          echo "=== 域名解析结果 ==="
+          getent ahosts ide.liuyingyong.cn | head -n 6
+          echo "=== ipv4 / ipv6 连通性 ==="
+          curl -4 -s -o /dev/null -w 'ipv4 -> %{http_code} %{time_total}s\n' --max-time 15 https://ide.liuyingyong.cn/
+          curl -6 -s -o /dev/null -w 'ipv6 -> %{http_code} %{time_total}s\n' --max-time 15 https://ide.liuyingyong.cn/ || echo "ipv6 不通"
           echo "=== IDE 日志里的错误 ==="
           IDE_LOG="$HOME/.local/share/HBuilder X/.log"
           if [ -f "$IDE_LOG" ]; then
