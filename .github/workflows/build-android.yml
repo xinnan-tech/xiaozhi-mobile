@@ -98,10 +98,8 @@ jobs:
             '[system_default_sect]' \
             'MaxProtocol = TLSv1.2' > /opt/hbx/openssl.cnf
           # 自带 OpenSSL 的编译期证书目录多半是 /usr/local/ssl，指一下
-          if [ ! -e /usr/local/ssl/certs ]; then
-            mkdir -p /usr/local/ssl
-            ln -sfn /etc/ssl/certs /usr/local/ssl/certs
-          fi
+          sudo mkdir -p /usr/local/ssl
+          sudo ln -sfn /etc/ssl/certs /usr/local/ssl/certs
           # Linux 版 cli 是无头运行，先把它拉起来
           "$HBX_CLI" open
           ready=0
