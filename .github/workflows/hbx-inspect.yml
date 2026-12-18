@@ -21,12 +21,20 @@ jobs:
           hdiutil detach "$mount"
           xattr -dr com.apple.quarantine /Applications/HBuilderV.app 2>/dev/null || true
 
-      - name: 找市场接口参数
+      - name: 列内置扩展
         run: |
-          W=/Applications/HBuilderV.app/Contents/Resources/app/out/vs/workbench/workbench.desktop.main.js
-          echo "=== plugin.info.url 用法 ==="
-          grep -aoh '.\{200\}plugin.info.url.\{200\}' "$W" | head -n 4
-          echo "=== pluginId 附近 ==="
-          grep -aoh '.\{200\}pluginId.\{200\}' "$W" | head -n 6
-          echo "=== download.url 用法 ==="
-          grep -aoh '.\{200\}download.url.\{200\}' "$W" | grep -v 'marketplace' | head -n 6
+          APP=/Applications/HBuilderV.app/Contents/Resources/app
+          ls "$APP/extensions"
+
+      - name: 找下载实现
+        run: |
+          APP=/Applications/HBuilderV.app/Contents/Resources/app
+          echo "=== 命中 hbuilder/download 的文件 ==="
+          grep -ral 'hbuilder/download' "$APP/out" "$APP/extensions" 2>/dev/null
+          echo "=== 上下文 ==="
+          for f in $(grep -ral 'hbuilder/download' "$APP/out" "$APP/extensions" 2>/dev/null); do
+            echo "--- $f"
+            grep -aoh '.\{120\}hbuilder/download.\{180\}' "$f" | head -n 3
+          done
+          echo "=== 谁在用 ext.download ==="
+          grep -ral 'ext\.download' "$APP/out" "$APP/extensions" 2>/dev/null | head -n 10
