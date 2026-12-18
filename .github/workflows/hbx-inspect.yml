@@ -14,7 +14,10 @@ jobs:
             "https://download1.dcloud.net.cn/download/HBuilderX.5.39.2026120809.linux_x64.full.tar.gz"
           mkdir -p /opt/hbx
           tar xzf "$RUNNER_TEMP/hbx.tar.gz" -C /opt/hbx
-          ls /opt/hbx/HBuilderX/libssl.so.1.1 /opt/hbx/HBuilderX/libcrypto.so.1.1
+          echo "=== 找 ssl 库 ==="
+          find /opt/hbx -name 'libssl.so*' -o -name 'libcrypto.so*' | head -n 10
+          echo "=== HBuilderX 链接的 ssl 库 ==="
+          ldd /opt/hbx/HBuilderX/HBuilderX 2>/dev/null | grep -iE "ssl|crypto" || true
 
       - name: 用自带 OpenSSL 握手
         run: |
@@ -44,36 +47,39 @@ jobs:
           extern const char *SSL_get_cipher_name(const SSL *);
           extern const char *OpenSSL_version(int);
           extern char *ERR_error_string(unsigned long, char *);
+          extern unsigned long ERR_get_error(void);
 
           int main(int argc, char **argv) {
-            const char *host = argv[1];
-            int port = atoi(argv[2]);
-            const SSL_METHOD *method = (argc > 3 && strcmp(argv[3], "12") == 0)
-                ? TLSv1_2_client_method() : TLS_client_method();
-            printf("openssl: %s  method=%s\n", OpenSSL_version(0), argc > 3 ? argv[3] : "default");
-            struct addrinfo hints, *res;
-            memset(&hints, 0, sizeof hints);
-            hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
-            char portstr[16]; snprintf(portstr, sizeof portstr, "%d", port);
-            if (getaddrinfo(host, portstr, &hints, &res) != 0) { printf("dns fail\n"); return 2; }
-            int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-            if (connect(fd, res->ai_addr, res->ai_addrlen) != 0) { printf("connect fail\n"); return 3; }
-            SSL_CTX *ctx = SSL_CTX_new(method);
-            SSL_CTX_set_default_verify_paths(ctx);
-            SSL_CTX_load_verify_locations(ctx, "/etc/ssl/certs/ca-certificates.crt", NULL);
-            SSL_CTX_set_verify(ctx, 0, 0);
-            SSL *ssl = SSL_new(ctx);
-            SSL_set_fd(ssl, fd);
-            SSL_ctrl(ssl, 55, 0, (void *)host);
-            int r = SSL_connect(ssl);
-            int e = SSL_get_error(ssl, r);
-            printf("SSL_connect=%d err=%d\n", r, e);
-            if (r == 1) printf("cipher=%s\n", SSL_get_cipher_name(ssl));
-            else { unsigned long err = ERR_get_error(); char buf[256]; if (err) printf("openssl error: %s\n", ERR_error_string(err, buf)); }
-            return r == 1 ? 0 : 1;
+          const char *host = argv[1];
+          int port = atoi(argv[2]);
+          const SSL_METHOD *method = (argc > 3 && strcmp(argv[3], "12") == 0)
+          ? TLSv1_2_client_method() : TLS_client_method();
+          printf("openssl: %s  method=%s\n", OpenSSL_version(0), argc > 3 ? argv[3] : "default");
+          struct addrinfo hints, *res;
+          memset(&hints, 0, sizeof hints);
+          hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
+          char portstr[16]; snprintf(portstr, sizeof portstr, "%d", port);
+          if (getaddrinfo(host, portstr, &hints, &res) != 0) { printf("dns fail\n"); return 2; }
+          int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+          if (connect(fd, res->ai_addr, res->ai_addrlen) != 0) { printf("connect fail\n"); return 3; }
+          SSL_CTX *ctx = SSL_CTX_new(method);
+          SSL_CTX_set_default_verify_paths(ctx);
+          SSL_CTX_load_verify_locations(ctx, "/etc/ssl/certs/ca-certificates.crt", NULL);
+          SSL_CTX_set_verify(ctx, 0, 0);
+          SSL *ssl = SSL_new(ctx);
+          SSL_set_fd(ssl, fd);
+          SSL_ctrl(ssl, 55, 0, (void *)host);
+          int r = SSL_connect(ssl);
+          int e = SSL_get_error(ssl, r);
+          printf("SSL_connect=%d err=%d\n", r, e);
+          if (r == 1) printf("cipher=%s\n", SSL_get_cipher_name(ssl));
+          else { unsigned long err = ERR_get_error(); char buf[256]; if (err) printf("openssl error: %s\n", ERR_error_string(err, buf)); }
+          return r == 1 ? 0 : 1;
           }
           CEOF
-          gcc /tmp/tlstest.c -o /tmp/tlstest -L/opt/hbx/HBuilderX -lssl -lcrypto -Wl,-rpath,/opt/hbx/HBuilderX 2>&1 | head -n 5
+          LIBDIR=$(dirname "$(find /opt/hbx -name 'libssl.so.1.1' | head -n 1)")
+          echo "LIBDIR=${LIBDIR}"
+          gcc /tmp/tlstest.c -o /tmp/tlstest -L"${LIBDIR}" -lssl -lcrypto -Wl,-rpath,"${LIBDIR}" 2>&1 | head -n 5
           echo "=== 默认 ==="
           /tmp/tlstest ide.liuyingyong.cn 443 || true
           echo "=== 只用 TLS1.2 ==="
