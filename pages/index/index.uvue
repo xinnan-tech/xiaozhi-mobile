@@ -132,8 +132,8 @@
 					<text v-if="addressError.length > 0" class="field-error">{{ addressError }}</text>
 					<text class="form-hint">小智服务的 OTA 接口地址，需以 /xiaozhi/ota/ 结尾</text>
 				</view>
-				<view class="save-role-button" @tap="saveRole">
-					<text class="save-role-label">{{ editingIndex >= 0 ? '保存修改' : '保存角色' }}</text>
+				<view class="save-role-button" :class="{ 'save-role-button-disabled': saving }" @tap="saveRole">
+					<text class="save-role-label">{{ saving ? '校验中…' : (editingIndex >= 0 ? '保存修改' : '保存角色') }}</text>
 				</view>
 			</scroll-view>
 		</view>
@@ -145,6 +145,7 @@
 
 <script lang="ts" setup>
 	import { requestMicPermission } from '@/services/pcm-audio.uts'
+	import { checkOtaAddress } from '@/services/ota.uts'
 
 	type Teacher = {
 		name : string
@@ -194,6 +195,10 @@
 	// 字段级错误提示，空串表示该字段没有错误
 	const nameError = ref('')
 	const addressError = ref('')
+	// 校验中：保存按钮显示「校验中…」并禁用，防止用户连点重复提交
+	const saving = ref(false)
+	// 本次会话已校验通过的地址：同一个地址不重复发请求（改个角色名不用白等一次）
+	const validatedAddresses : string[] = []
 
 	// 用户一改动某个字段，就清掉它自己的错误，不用等下次提交
 	watch(roleName, () => {
@@ -604,7 +609,8 @@
 		})
 	}
 
-	function saveRole() {
+	async function saveRole() {
+		if (saving.value) return
 		const name = roleName.value.trim()
 		const address = roleAddress.value.trim()
 		let mac = roleMac.value.trim().toUpperCase()
@@ -634,6 +640,21 @@
 		// MAC 已改为自动生成，不再让用户填；万一为空或非法就当场补一个
 		if (!/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(mac)) {
 			mac = generateMac()
+		}
+		// 地址校验：必须真的从 OTA 接口拿到 websocket 地址才算通过。
+		// 同一个地址本次会话已验证过就跳过网络请求。
+		if (validatedAddresses.indexOf(address) === -1) {
+			saving.value = true
+			uni.showLoading({ title: '正在校验 OTA 地址…', mask: true })
+			const problem = await checkOtaAddress(address, mac)
+			uni.hideLoading()
+			saving.value = false
+			if (problem.length > 0) {
+				// 校验不通过：当前角色不保存，其他角色也不写地址
+				addressError.value = problem
+				return
+			}
+			validatedAddresses.push(address)
 		}
 		const image = avatarOptions.value[selectedAvatarIndex.value]
 		if (editingIndex.value >= 0 && editingIndex.value < teachers.value.length) {
@@ -1011,6 +1032,10 @@
 		color: #fff;
 		font-size: 17px;
 		font-weight: 700;
+	}
+
+	.save-role-button-disabled {
+		opacity: 0.6;
 	}
 
 	.content {
