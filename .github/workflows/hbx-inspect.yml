@@ -1,0 +1,44 @@
+name: hbx-inspect
+
+on:
+  workflow_dispatch:
+
+env:
+  HBUILDERV_VERSION: '5.39.2026120809'
+
+jobs:
+  inspect:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: 下载并解包
+        run: |
+          dmg="$RUNNER_TEMP/HBuilderV.dmg"
+          mount="$RUNNER_TEMP/hbv-mount"
+          curl -fL --retry 3 -o "$dmg" "https://download1.dcloud.net.cn/hbuilderv/download/HBuilderV.${HBUILDERV_VERSION}.arm64.dmg"
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount"
+          cp -R "$mount"/*.app /Applications/
+          hdiutil detach "$mount"
+          xattr -dr com.apple.quarantine /Applications/HBuilderV.app 2>/dev/null || true
+
+      - name: 看目录结构
+        run: |
+          echo "=== Resources/app 顶层 ==="
+          ls /Applications/HBuilderV.app/Contents/Resources/app | head -n 60
+          echo "=== extensions / plugins 目录 ==="
+          find /Applications/HBuilderV.app/Contents -maxdepth 5 -type d \( -name 'extensions' -o -name 'plugins' \) | head -n 20
+          echo "=== 含 uniapp 的目录 ==="
+          find /Applications/HBuilderV.app/Contents -maxdepth 6 -iname '*uniapp*' | head -n 20
+
+      - name: 看 cli 包装脚本
+        run: |
+          echo "=== bin/cli ==="
+          file /Applications/HBuilderV.app/Contents/Resources/app/bin/cli
+          head -c 4000 /Applications/HBuilderV.app/Contents/Resources/app/bin/cli
+
+      - name: 抓扩展检查逻辑
+        run: |
+          echo "=== grep uniapp-sdk ==="
+          grep -rl 'uniapp-sdk' /Applications/HBuilderV.app/Contents/Resources/app 2>/dev/null | head -n 10
+          echo "=== grep HBUILDERX_SDK ==="
+          grep -rl 'HBUILDERX_SDK' /Applications/HBuilderV.app/Contents/Resources/app 2>/dev/null | head -n 10
