@@ -44,7 +44,6 @@ jobs:
           extern int SSL_connect(SSL *);
           extern int SSL_get_error(const SSL *, int);
           extern long SSL_ctrl(SSL *, int, long, void *);
-          extern const char *SSL_get_cipher_name(const SSL *);
           extern const char *OpenSSL_version(int);
           extern char *ERR_error_string(unsigned long, char *);
           extern unsigned long ERR_get_error(void);
@@ -72,7 +71,7 @@ jobs:
           int r = SSL_connect(ssl);
           int e = SSL_get_error(ssl, r);
           printf("SSL_connect=%d err=%d\n", r, e);
-          if (r == 1) printf("cipher=%s\n", SSL_get_cipher_name(ssl));
+          if (r == 1) printf("handshake ok\n");
           else { unsigned long err = ERR_get_error(); char buf[256]; if (err) printf("openssl error: %s\n", ERR_error_string(err, buf)); }
           return r == 1 ? 0 : 1;
           }
