@@ -1,6 +1,6 @@
 # xiaozhi-mobile
 
-手机上跑的开源语音对话智能体客户端，Android 和 iOS 都支持。服务端需要自己部署 [xiaozhi-esp32-server](https://github.com/xinnan-tech/xiaozhi-esp32-server)。
+手机上跑的开源语音对话智能体客户端，Android、iOS 和鸿蒙都支持。服务端需要自己部署 [xiaozhi-esp32-server](https://github.com/xinnan-tech/xiaozhi-esp32-server)。
 
 ## 能做什么
 
@@ -10,13 +10,25 @@
 
 ![角色配置界面](./docs/slides/xiaozhi-role-config.svg)
 
+## 支持平台
+
+| 平台 | 支持 | 下载地址 |
+| --- | :---: | --- |
+| Android | ✅ | [Releases 页下载](https://github.com/xinnan-tech/xiaozhi-mobile/releases) |
+| 鸿蒙 | ✅ | 自行编译打包 |
+| iOS | ✅ | 自行编译打包 |
+
+Android 安装包每次发版自动打包，直接去 Releases 页下载即可。
+
+鸿蒙和 iOS 需要自行编译打包：鸿蒙要在本地装 DevEco Studio 出包，并且必须签名（调试包只能装到证书里绑定了的那台设备）；iOS 要用 Xcode 编译并签名。
+
 ## 快速开始
 
 > [!WARNING]
 > 服务端需为 **xiaozhi-esp32-server 0.9.9 或更高版本**。
 > 本客户端使用自 0.9.9 起引入的 PCM 音频流，旧版服务端使用 OPUS，无法与本客户端正常通信。
 
-安装包可以在 Releases 页下载。首次启动时需要填入自己的服务端地址，应用不预置任何默认服务端。
+首次启动时需要填入自己的服务端地址，应用不预置任何默认服务端。
 
 用之前需要先自己部署 xiaozhi-esp32-server 服务端。语音和文本会发送到客户端所连接的服务端，不要连来源不明的第三方服务端。
 
