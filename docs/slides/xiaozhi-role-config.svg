@@ -483,7 +483,7 @@
 </defs>
 <path d="M0 0H1280V720H0Z" fill="#ffffff"/>
 <g clip-path="url(#clip_1)">
-<path transform="matrix(1,0,0,1,0,-720)" d="M0 720H1280V1440H0Z" fill="#faf9f6"/>
+<path transform="matrix(1,0,0,1,0,-720)" d="M0 720H1280V1440H0Z" fill="#ffffff"/>
 </g>
 <g id="soft-shadows">
 <image x="297.500" y="62.594" width="356" height="612" xlink:href="data:image/png;base64,
