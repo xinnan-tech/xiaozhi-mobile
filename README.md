@@ -2,14 +2,6 @@
 
 手机上跑的开源语音对话智能体客户端，Android、iOS 和鸿蒙都支持。服务端需要自己部署 [xiaozhi-esp32-server](https://github.com/xinnan-tech/xiaozhi-esp32-server)。
 
-## 能做什么
-
-手动触发语音对话，支持实时打断。知识问答、文本朗读、语音输入。可以通过服务端接入工具调用。
-
-![通话界面](./docs/slides/xiaozhi-home-call.svg)
-
-![角色配置界面](./docs/slides/xiaozhi-role-config.svg)
-
 ## 支持平台
 
 | 平台 | 支持 | 下载地址 |
@@ -21,6 +13,14 @@
 Android 安装包每次发版自动打包，直接去 Releases 页下载即可。
 
 鸿蒙和 iOS 需要自行编译打包：鸿蒙要在本地装 DevEco Studio 出包，并且必须签名（调试包只能装到证书里绑定了的那台设备）；iOS 要用 Xcode 编译并签名。
+
+## 能做什么
+
+手动触发语音对话，支持实时打断。知识问答、文本朗读、语音输入。可以通过服务端接入工具调用。
+
+![通话界面](./docs/slides/xiaozhi-home-call.svg)
+
+![角色配置界面](./docs/slides/xiaozhi-role-config.svg)
 
 ## 快速开始
 
