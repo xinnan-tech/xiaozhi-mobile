@@ -201,9 +201,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "$APK_PATH" \
-            --title "$GITHUB_REF_NAME" \
-            --generate-notes
+          # Release 可能已经存在：用户在 GitHub 页面点「Create a new release」时
+          # 会先建出 Release 和 tag，trigger 照常触发，但这里再 create 就会报
+          # "release already exists"。所以存在就只传附件（--clobber 让重跑能覆盖），
+          # 不存在才建。
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "Release ${GITHUB_REF_NAME} 已存在，把 apk 挂上去"
+            gh release upload "$GITHUB_REF_NAME" "$APK_PATH" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$APK_PATH" \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes
+          fi
 
       - name: 关闭 HBuilderX
         if: always()
