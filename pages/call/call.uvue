@@ -1,7 +1,7 @@
 <template>
 	<view class="call-page">
 		<!-- 背景：角色全身图铺满，上下各压一层渐变，让文字有对比度 -->
-		<image class="call-bg" :src="toDisplaySrc(heroImage)" mode="aspectFill"></image>
+		<image v-if="heroImage.length > 0" class="call-bg" :src="toDisplaySrc(heroImage)" mode="aspectFill"></image>
 		<view class="call-shade-top"></view>
 		<view class="call-shade-bottom"></view>
 
@@ -56,8 +56,9 @@
 	// 和 index 页面约定的存储 key，进页面时读一次，不靠 URL 传参（路径里有斜杠，转码容易踩坑）
 	const CALL_TARGET_KEY = 'xiaozhi_call_target'
 
-	const roleName = ref('Amy')
-	const heroImage = ref('/static/amy-v4.jpg')
+	// 通话界面角色信息
+	const roleName = ref('')
+	const heroImage = ref('')
 
 	// connecting | listening | speaking | error | closed
 	const status = ref('connecting')
@@ -161,6 +162,10 @@
 		}
 	}
 
+	// getStorageSync 是同步的，在 setup 顶层就读，首帧渲染前 roleName/heroImage 已是目标角色。
+	// 之前放在 onMounted 里读，首帧先画出空/默认值，再被覆盖，视觉上就是先闪一个角色。
+	const bootTarget = loadTarget()
+
 	// 简单 sleep，预热时按帧节奏喂静音用
 	function delay(ms : number) : Promise<void> {
 		return new Promise<void>((resolve) => {
@@ -216,7 +221,7 @@
 	}
 
 	onMounted(() => {
-		const target = loadTarget()
+		const target = bootTarget
 		if (target == null) {
 			status.value = 'error'
 			setSubtitle('没有找到要通话的角色', false)
