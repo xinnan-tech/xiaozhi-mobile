@@ -80,10 +80,10 @@
 	// 这句话是谁说的：true = 用户自己的识别结果（绿底），false = 助手/系统提示（深色）
 	const subtitleFromUser = ref(false)
 
-	// 按钮视觉状态：同一喇叭图标，无 active = 听筒（默认），有 active = 扬声器。
-	// 保持原有 active 样式不动，默认听筒。
+	// 按钮视觉状态：同一喇叭图标，有 active = 扬声器（默认），无 active = 听筒。
+	// 保持原有 active 样式不动，默认扬声器。
 	const audioBtnPressed = ref(false)
-	const audioOutput = ref('earpiece')
+	const audioOutput = ref('speaker')
 
 	const audioBtnClass = computed(() : string => {
 		let cls = ''
@@ -95,7 +95,8 @@
 	function onAudioBtnTap() {
 		audioOutput.value = audioOutput.value === 'earpiece' ? 'speaker' : 'earpiece'
 		// 真正切音频路由：通话模式下 speakerphone 联动麦克风（扬声器=顶部麦+AEC，听筒=主麦）。
-		// player 可能还没建好（进页面预热阶段），空指针就跳过默认外放状态。
+		// player 可能还没建好（进页面预热阶段），空指针就跳过这次下发，
+		// 建轨成功后 initPlayer 会按 audioOutput 当前值补一次。
 		const target = player
 		if (target == null) return
 		const on = audioOutput.value === 'speaker'
@@ -247,13 +248,8 @@
 			console.log('[audio] iOS 跳过 JS 预热（Swift 看门狗自保首句）')
 			return
 		}
-		// 蓝牙场景预热加长：SCO 链路即使已连通，头几帧音频过去时仍有一次稳定过程，
-		// 12 帧（约 360ms）压不住，首句还是缺字。翻倍到 30 帧把这段瞬态彻底耗掉。
-		let frames = 12
-		try {
-			if (p.isScoConnected()) frames = 30
-		} catch (e) {
-		}
+		// 12 帧（约 360ms）静音，把 play() 首次启动的瞬态耗掉，正式内容从稳定态开始。
+		const frames = 12
 		const silence = new ArrayBuffer(2880)
 		for (let i = 0; i < frames; i++) {
 			p.write(silence)
@@ -263,38 +259,11 @@
 	}
 
 	// 进页面就建轨 + 预热，拨号前完成。
-	// 蓝牙场景关键：必须先主动拉起 SCO 并等链路真正连通，再建轨+预热。
-	// 否则首句 TTS 撞在 SCO 异步建链的路由切换上——手机先出一个字、
-	// 切到蓝牙后这段还缺字。路由切换的瞬态全部消耗在没人听的预热静音里。
+	// 首句 TTS 必须在播放器就绪之后才能到达，否则 onAudio 里 player 还是 null，
+	// 前几帧 PCM 会被直接丢掉——表现就是「完全听不到开头」。
 	async function initPlayer() : Promise<boolean> {
 		console.log('[audio] 预初始化播放器开始')
 		const newPlayer = new PcmPlayer()
-		// 建轨前拉 SCO：检测蓝牙 + 主动连接。必须在 start() 之前，顺序反了链路起不来。
-		let hasBt = false
-		try {
-			hasBt = newPlayer.prepareSco()
-		} catch (e) {
-			console.log('[audio] prepareSco 异常（忽略，按无蓝牙继续）')
-		}
-		if (hasBt) {
-			console.log('[audio] 检测到蓝牙耳机，等待 SCO 链路连通...')
-			let waited = 0
-			let connected = false
-			// 【必须大于原生 pcmIsScoConnected 的判定阈值】之前 JS 2000ms /
-			// 原生 2500ms，等待必然超时、永远走不到 SCO 连通分支，预热也加不长。
-			// 现在原生 1500ms 判定、JS 最多 3000ms，超时就按当前路由继续。
-			while (waited < 3000) {
-				try {
-					connected = newPlayer.isScoConnected()
-				} catch (e) {
-					connected = false
-				}
-				if (connected) break
-				await delay(60)
-				waited = waited + 60
-			}
-			console.log('[audio] SCO 等待结果 connected=' + connected + ' waited=' + waited + 'ms')
-		}
 		const ok = newPlayer.start(PLAY_SAMPLE_RATE, 1)
 		console.log('[audio] 预初始化建轨返回 ' + ok)
 		if (!ok) {
@@ -324,11 +293,9 @@
 			setSubtitle('还没设置 OTA 地址，请回角色设置里填写后再拨号', false)
 			return
 		}
-		// 【蓝牙修复】必须串行：先完成 SCO 建链 + 建轨 + 预热，再拨号。
-		// 之前并行是为了省几百毫秒握手时间，但蓝牙 SCO 建链要 1~2 秒，
-		// WS 一连上服务端立刻推首句 TTS，onAudio 里 player 还是 null，
-		// 首句前 1.7 秒的 PCM 被直接丢掉——表现就是「完全听不到开头」。
-		// 宁可接通慢 2 秒，也不能丢首句。
+		// 必须串行：先建轨 + 预热，再拨号。
+		// WS 一连上服务端就推首句 TTS，并行时 player 还是 null，
+		// 开头那段 PCM 会被直接丢掉。宁可接通慢一点，也不能丢首句。
 		status.value = 'connecting'
 		setSubtitle('正在接通…', false)
 		playerWarmPromise = initPlayer()

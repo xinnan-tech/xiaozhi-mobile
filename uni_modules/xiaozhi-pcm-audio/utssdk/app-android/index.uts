@@ -9,7 +9,7 @@
  * 否则会报「参数类型不匹配：实际类型为 'Number'，预期类型为 'Int'」。
  */
 
-import { PcmStartCapture, PcmRead, PcmStopCapture, PcmStartPlayer, PcmWrite, PcmStopPlayer, PcmDiagnostics, PcmRequestPermission, PcmHasPermission, PcmPeak, PcmSwitchToVoiceComm, PcmReopen, PcmPlayerDiag, PcmPrepareSco, PcmIsScoConnected, PcmRequestBluetoothPermission, PcmSetSpeakerphone } from '../interface.uts'
+import { PcmStartCapture, PcmRead, PcmStopCapture, PcmStartPlayer, PcmWrite, PcmStopPlayer, PcmDiagnostics, PcmRequestPermission, PcmHasPermission, PcmPeak, PcmSwitchToVoiceComm, PcmReopen, PcmPlayerDiag, PcmSetSpeakerphone } from '../interface.uts'
 
 import AudioRecord from 'android.media.AudioRecord'
 import AudioTrack from 'android.media.AudioTrack'
@@ -72,35 +72,7 @@ function attachAec(r : AudioRecord) {
 // 幂等标志：播放器建轨调一次、采集启动又调一次。setMode/setSpeakerphoneOn 会触发
 // 音频路由重建，第二次调用正好打断刚开始播的第一句话（开头断续、只剩后半句）。
 // 已经进过通话模式就不再重复调用，从根上消除这次路由抖动。
-//
-// 【蓝牙修复】连着蓝牙耳机时不再强制外放：setSpeakerphoneOn(true) 会把蓝牙 SCO
-// 路由掐掉、强行切回扬声器；系统随后切回蓝牙的那次路由重建正好撞上首句 TTS，
-// 开头一段 PCM 被丢（第二句起正常，就是链路切完稳定了）。
-// 检测到蓝牙音频连接就跳过强制外放，让系统自己把通话流路由到蓝牙 SCO。
 let commModeEntered : boolean = false
-// 本次通话是否检测到蓝牙音频输出，供 pcmPlayerDiag 打出来核对
-let btAudioDetected : boolean = false
-
-// 蓝牙音频连接检测：SCO 激活 / SCO 通话外可用 / A2DP 开启，任一命中即认为连着蓝牙。
-// 三个都是兼容性很好的老 API；逐个 try 是因为个别定制 ROM 上会抛。
-function detectBluetoothAudio(am : AudioManager) : boolean {
-	let bt : boolean = false
-	try {
-		bt = am.isBluetoothScoOn()
-	} catch (e) {
-	}
-	if (bt) return true
-	try {
-		bt = am.isBluetoothScoAvailableOffCall()
-	} catch (e) {
-	}
-	if (bt) return true
-	try {
-		bt = am.isBluetoothA2dpOn()
-	} catch (e) {
-	}
-	return bt
-}
 
 function enterCommMode() {
 	if (commModeEntered) return
@@ -111,86 +83,20 @@ function enterCommMode() {
 		am.setMode(AudioManager.MODE_IN_COMMUNICATION)
 	} catch (e) {
 	}
-	// 蓝牙连着就不抢路由，交给 SCO；非蓝牙场景显式切到听筒（默认听筒）。
-	// 之前这里强制 true 外放，导致 UI 默认听筒时实际从扬声器出、按钮第一次点没变化。
-	// 用户点按钮切扬声器由 pcmSetSpeakerphone 单独下发。
-	btAudioDetected = detectBluetoothAudio(am)
-	if (!btAudioDetected) {
-		try {
-			am.setSpeakerphoneOn(false)
-		} catch (e) {
-		}
+	// 默认扬声器：setSpeakerphoneOn(true) 切外放（顶部麦 + AEC）。
+	// 用户点按钮切听筒由 pcmSetSpeakerphone 单独下发。
+	try {
+		am.setSpeakerphoneOn(true)
+	} catch (e) {
 	}
 }
 
-// SCO 连接请求是否已发出（区分「还没请求」和「请求了但链路还没建好」）
-let scoRequested : boolean = false
-// 发出 SCO 请求的时间戳：isBluetoothScoOn 调完立刻 true，判断不了链路是否真建好，
-// 用「请求已发出 + 经过足够时间」近似。SCO 建链通常 0.3~1.5s，1.5s 足够。
-let scoRequestedAt : number = 0
-
-// ============================================================
-// 蓝牙 SCO 链路主动建立
-//
-// 蓝牙耳机下播放器走 STREAM_VOICE_CALL，这个流在蓝牙上走 SCO（HFP），
-// 而 SCO 是「按需异步建立」的：系统要等检测到下行有数据流才拉起链路，
-// 整个过程几百毫秒到一两秒。旧代码从不主动 startBluetoothSco，首句 TTS
-// 就撞在这条链路的建立+路由切换上，表现成「手机先出一个字 → 切到蓝牙 →
-// 蓝牙这段还缺字」。修复：建轨/预热之前先把 SCO 拉起来，等真正连通再播。
-// ============================================================
-
-// 建轨前调用：检测蓝牙并主动拉起 SCO。返回是否检测到蓝牙音频。
-// 注意：必须在 enterCommMode（setMode 通话模式）之后调，顺序反了 SCO 起不来。
-export const pcmPrepareSco : PcmPrepareSco = function () : boolean {
-	const am = getAudioManager()
-	if (am == null) return false
-	// 幂等：通话模式已在建轨/采集里进过，这里确保顺序正确
-	enterCommMode()
-	const bt = detectBluetoothAudio(am)
-	if (!bt) return false
-	// 已经请求过就不再重复 start，避免某些机型反复触发路由重建
-	if (scoRequested) return true
-	scoRequested = true
-	scoRequestedAt = Date.now()
-	try {
-		am.startBluetoothSco()
-	} catch (e) {
-	}
-	// 部分机型只 start 不够，必须显式 setBluetoothScoOn 才真正切过去
-	try {
-		am.setBluetoothScoOn(true)
-	} catch (e) {
-	}
-	return true
-}
-
-// SCO 链路是否「基本建好」。
-// 注意：UTS 编译器不支持 AudioManager.getDevicesForType（找不到名称），
-// isBluetoothScoOn 又是调完就恒 true、判断不了实际建链进度。两者都靠不住。
-// 用「请求已发出 + 经过足够时间」近似：js 侧会持续轮询这个，等满 1.5s 才放行建轨。
-// 1.5s 覆盖绝大多数机型的 SCO 建链时间；个别特别慢的机型第一次仍可能丢字，
-// 但预热静音已加长到 30 帧，剩下这点瞬态也能吃掉。
-export const pcmIsScoConnected : PcmIsScoConnected = function () : boolean {
-	if (!scoRequested) return false
-	const am = getAudioManager()
-	// 没经过足够时间就是还没建好，直接 false——绝不能靠 isBluetoothScoOn 提前放行
-	if (Date.now() - scoRequestedAt < 1500) return false
-	if (am == null) return true
-	// 时间够了，SCO 标志作为「请求仍生效」的二次确认；权限受限拿不到就按时间放行
-	try {
-		return am.isBluetoothScoOn()
-	} catch (e) {
-		return true
-	}
-}
-
-// 听筒/扬声器切换：默认听筒（enterCommMode 里非蓝牙场景 setSpeakerphoneOn(false)），
-// 所以初值 false。这个变量只用于诊断串回显，真实状态以系统 AudioManager 为准。
-let speakerphoneOn : boolean = false
+// 听筒/扬声器切换：默认扬声器（enterCommMode 里 setSpeakerphoneOn(true)），
+// 所以初值 true。这个变量只用于诊断串回显，真实状态以系统 AudioManager 为准。
+let speakerphoneOn : boolean = true
 
 // 通话中切听筒/扬声器。通话模式下 setSpeakerphoneOn 会联动切换麦克风：
 // true = 扬声器 + 顶部麦 + AEC，false = 听筒 + 底部主麦，不用单独切麦克风。
-// 连着蓝牙时 SCO 是唯一输出，这个调用对蓝牙无效但安全，不会崩。
 // setSpeakerphoneOn 返回 void，没有失败信号；能走到这里就算下发成功，
 // 个别机型不支持时系统内部忽略，诊断串 spk= 回显的是下发值而非真实路由。
 export const pcmSetSpeakerphone : PcmSetSpeakerphone = function (on : boolean) : boolean {
@@ -209,42 +115,12 @@ export const pcmSetSpeakerphone : PcmSetSpeakerphone = function (on : boolean) :
 // 别的 App 放音乐/打电话都会不正常。
 function leaveCommMode() {
 	commModeEntered = false
-	// 下次拨号默认走听筒，诊断初值和 UI 默认值对齐
-	speakerphoneOn = false
+	// 下次拨号默认走扬声器，诊断初值和 UI 默认值对齐
+	speakerphoneOn = true
 	const am = getAudioManager()
 	if (am == null) return
-	// 停 SCO 并清标志，否则下次拨号 pcmPrepareSco 会因 scoRequested=true 直接跳过
-	if (scoRequested) {
-		scoRequested = false
-		try {
-			am.stopBluetoothSco()
-		} catch (e) {
-		}
-		try {
-			am.setBluetoothScoOn(false)
-		} catch (e) {
-		}
-	}
 	try {
 		am.setMode(AudioManager.MODE_NORMAL)
-	} catch (e) {
-	}
-}
-
-// 蓝牙权限申请（Android 12+/API 31+）：BLUETOOTH_CONNECT 是危险权限，
-// 不申请的话 startBluetoothSco / setBluetoothScoOn 抛 SecurityException，SCO 起不来。
-// 低版本上没有这个权限，系统会自动忽略，无害。只发请求不等结果。
-export const pcmRequestBluetoothPermission : PcmRequestBluetoothPermission = function () {
-	const activity = UTSAndroid.getUniActivity()
-	if (activity == null) return
-	const permissions = ['android.permission.BLUETOOTH_CONNECT']
-	try {
-		if (UTSAndroid.checkSystemPermissionGranted(activity, permissions)) return
-		UTSAndroid.requestSystemPermission(activity, permissions,
-			(allRight : boolean, grantedList : Array<string>) => {
-			},
-			(doNotAskAgain : boolean, grantedList : Array<string>) => {
-			})
 	} catch (e) {
 	}
 }
@@ -631,31 +507,6 @@ export const pcmStartPlayer : PcmStartPlayer = function (sampleRate : number, ch
 		// 留在 STREAM_MUSIC 的话采集端消不掉外放回声，助手会听到自己在说话。
 		// 代价：音量由「通话音量」控制，不再是媒体音量。
 		enterCommMode()
-		// 【听不到兜底】蓝牙场景本来不抢路由、留给 SCO，但通话模式下若 SCO 没真正建起来，
-		// 系统默认路由是听筒——用户戴着耳机堵住听筒就完全听不到。
-		// 这里按最终 SCO 状态兜底：SCO 没通就强制外放，至少保证有声；通了就不碰路由。
-		if (btAudioDetected && !pcmIsScoConnected()) {
-			try {
-				const amFallback = getAudioManager()
-				if (amFallback != null) {
-					// 关键：先撤销 SCO 请求再强制外放。否则 SCO 请求还挂着，
-					// 链路晚几秒建好又把路由从扬声器抢走，AudioTrack 状态仍是
-					// PLAYING（日志 play=3 started=true）但实际无声——正是这次现象。
-					try {
-						amFallback.stopBluetoothSco()
-					} catch (e) {
-					}
-					try {
-						amFallback.setBluetoothScoOn(false)
-					} catch (e) {
-					}
-					amFallback.setSpeakerphoneOn(true)
-				}
-			} catch (e) {
-			}
-			// 让诊断串和后续判断都按「SCO 已放弃」走，别再把它当连通
-			scoRequested = false
-		}
 		const t = new AudioTrack(AudioManager.STREAM_VOICE_CALL, sampleRate.toInt(), channelConfig,
 			AudioFormat.ENCODING_PCM_16BIT, (minBytes * 4).toInt(), AudioTrack.MODE_STREAM)
 		if (t.getState() != AudioTrack.STATE_INITIALIZED) {
@@ -758,20 +609,18 @@ export const pcmPlayerDiag : PcmPlayerDiag = function () : string {
 		} catch (e) {
 		}
 	}
-	// bt= 有没有检测到蓝牙，sco= SCO 链路是否已真正连通。
-	// 首句丢字排查：bt=1 但 sco=0 时建轨 → 首句必撞路由切换，等 sco=1 再建轨才对。
-	const scoInfo = ' bt=' + (btAudioDetected ? 1 : 0) + ' sco=' + (pcmIsScoConnected() ? 1 : 0) +
-		' spk=' + (speakerphoneOn ? 1 : 0)
+	// spk= 是按钮下发值（诊断回显，不是系统真实路由）
+	const spkInfo = ' spk=' + (speakerphoneOn ? 1 : 0)
 	// 注意 uts 的可空收窄：这里先判空返回，再往下用，别用三元表达式拼
 	if (t == null) {
-		return 'none rate=' + trackRate + ' ch=' + trackChannels + scoInfo +
+		return 'none rate=' + trackRate + ' ch=' + trackChannels + spkInfo +
 			' wrote=' + trackWrote + 'B fail=' + trackFail + volInfo +
 			(trackStartFail.length > 0 ? (' failMsg=' + trackStartFail) : '')
 	}
 	// started 标 play 是否已触发；buf/prime 看预缓冲攒到多少才起播，
 	// 排查「丢第二帧」时确认 started 翻转时机和 prime 阈值是否合理。
 	return 'state=' + t.getState() + ' play=' + t.getPlayState() + ' started=' + trackStarted +
-		scoInfo +
+		spkInfo +
 		' buf=' + trackBuffered + '/' + trackPrimeBytes + ' rate=' + trackRate +
 		' ch=' + trackChannels + ' wrote=' + trackWrote + 'B fail=' + trackFail + ' last=' + trackLastWrite + volInfo +
 		(trackStartFail.length > 0 ? (' failMsg=' + trackStartFail) : '')
