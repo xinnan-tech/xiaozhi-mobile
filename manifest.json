@@ -2,8 +2,8 @@
 	"name": "xiaozhi",
 	"appid": "__UNI__F1B331C",
 	"description": "xiaozhi-mobile",
-	"versionName": "0.1.0",
-	"versionCode": "100",
+	"versionName": "0.1.1",
+	"versionCode": "101",
 	"uni-app-x": {
 		"vapor": true,
 		"styleIsolationVersion": "2",
