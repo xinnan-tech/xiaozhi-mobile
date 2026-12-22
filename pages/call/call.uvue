@@ -10,10 +10,24 @@
 
 			<text class="call-name">{{ roleName }}</text>
 
-			<view class="call-status-pill">
-				<view class="status-dot" :class="dotClass"></view>
-				<text class="status-text">{{ statusLabel }}</text>
-				<text v-if="showTimer" class="status-timer">{{ elapsedText }}</text>
+			<view class="call-status-row">
+				<!-- 听筒/扬声器切换只在 Android 实现，iOS/鸿蒙暂不实现 -->
+				<!-- #ifdef APP-ANDROID -->
+				<!-- 左侧等宽占位，让状态胶囊依然居中 -->
+				<view class="audio-switch-spacer"></view>
+				<!-- #endif -->
+				<view class="call-status-pill">
+					<view class="status-dot" :class="dotClass"></view>
+					<text class="status-text">{{ statusLabel }}</text>
+					<text v-if="showTimer" class="status-timer">{{ elapsedText }}</text>
+				</view>
+				<!-- #ifdef APP-ANDROID -->
+				<!-- 听筒/扬声器入口 iOS/鸿蒙暂不实现 -->
+				<view class="audio-switch-btn" :class="audioBtnClass" @tap="onAudioBtnTap"
+					@touchstart="onAudioBtnDown" @touchend="onAudioBtnUp" @touchcancel="onAudioBtnUp">
+					<image class="audio-switch-icon" src="/static/icons/speaker.png" mode="aspectFit"></image>
+				</view>
+				<!-- #endif -->
 			</view>
 
 			<!-- 中间留白，把人物让出来 -->
@@ -65,6 +79,37 @@
 	const subtitle = ref('正在接通…')
 	// 这句话是谁说的：true = 用户自己的识别结果（绿底），false = 助手/系统提示（深色）
 	const subtitleFromUser = ref(false)
+
+	// 按钮视觉状态：同一喇叭图标，无 active = 听筒（默认），有 active = 扬声器。
+	// 保持原有 active 样式不动，默认听筒。
+	const audioBtnPressed = ref(false)
+	const audioOutput = ref('earpiece')
+
+	const audioBtnClass = computed(() : string => {
+		let cls = ''
+		if (audioBtnPressed.value) cls = cls + ' audio-switch-btn-pressed'
+		if (audioOutput.value === 'speaker') cls = cls + ' audio-switch-btn-active'
+		return cls.trim()
+	})
+
+	function onAudioBtnTap() {
+		audioOutput.value = audioOutput.value === 'earpiece' ? 'speaker' : 'earpiece'
+		// 真正切音频路由：通话模式下 speakerphone 联动麦克风（扬声器=顶部麦+AEC，听筒=主麦）。
+		// player 可能还没建好（进页面预热阶段），空指针就跳过默认外放状态。
+		const target = player
+		if (target == null) return
+		const on = audioOutput.value === 'speaker'
+		target.setSpeakerphone(on)
+		console.log('[audio] 听筒/扬声器切换 → ' + (on ? '扬声器' : '听筒') + ' ' + target.diagnostics())
+	}
+
+	function onAudioBtnDown() {
+		audioBtnPressed.value = true
+	}
+
+	function onAudioBtnUp() {
+		audioBtnPressed.value = false
+	}
 
 	// 统一入口：避免以后新增提示语时忘了把绿底标记清回去
 	function setSubtitle(text : string, fromUser : boolean) {
@@ -251,6 +296,10 @@
 			return false
 		}
 		player = newPlayer
+		// 预热阶段用户可能已经点过听筒/扬声器按钮：那次点击时 player 还没建好，
+		// 只翻了 UI 状态没下发原生。这里建轨成功后按当前状态无条件下发一次，
+		// 避免 UI 和路由不一致（原来只判 earpiece，预热时切到扬声器的状态会被冲掉）。
+		newPlayer.setSpeakerphone(audioOutput.value === 'speaker')
 		await primePlayer(newPlayer)
 		if (hungUp) return false
 		console.log('[audio] 预初始化播放器完成')
@@ -681,13 +730,27 @@
 		font-weight: 700;
 	}
 
+	.call-status-row {
+		display: flex;
+		flex-direction: row;
+		align-items: center;
+		justify-content: center;
+		width: 100%;
+		margin-top: 12px;
+	}
+
+	.audio-switch-spacer {
+		flex-shrink: 0;
+		width: 38px;
+		height: 30px;
+	}
+
 	.call-status-pill {
 		display: flex;
 		flex-direction: row;
 		align-items: center;
 		justify-content: center;
 		height: 30px;
-		margin-top: 12px;
 		padding: 0 13px;
 		border-radius: 15px;
 		background-color: rgba(0, 0, 0, 0.38);
@@ -723,6 +786,40 @@
 		margin-left: 8px;
 		color: #b0b3b8;
 		font-size: 13px;
+	}
+
+	/* 跟状态胶囊同一行，靠左等宽占位块抵消宽度，胶囊仍居中 */
+	.audio-switch-btn {
+		display: flex;
+		flex-shrink: 0;
+		align-items: center;
+		justify-content: center;
+		box-sizing: border-box;
+		width: 30px;
+		height: 30px;
+		margin-left: 8px;
+		border-radius: 15px;
+		border: 1px solid rgba(255, 255, 255, 0.22);
+		background-color: rgba(0, 0, 0, 0.55);
+		transition: transform 120ms ease, background-color 120ms ease, border-color 120ms ease;
+	}
+
+	.audio-switch-btn-pressed {
+		transform: scale(0.9);
+		border-color: rgba(124, 242, 165, 0.9);
+		background-color: rgba(124, 242, 165, 0.2);
+	}
+
+	/* 扬声器保持态：点一下后松手仍高亮；无 active 即听筒 */
+	.audio-switch-btn-active {
+		border-color: rgba(124, 242, 165, 0.85);
+		background-color: rgba(124, 242, 165, 0.14);
+		box-shadow: 0 0 12px rgba(124, 242, 165, 0.28);
+	}
+
+	.audio-switch-icon {
+		width: 18px;
+		height: 18px;
 	}
 
 	.call-spacer {

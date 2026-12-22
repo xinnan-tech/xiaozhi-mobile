@@ -8,6 +8,12 @@ import { pcmStartCapture, pcmRead, pcmStopCapture, pcmStartPlayer, pcmWrite, pcm
 import { pcmPrepareSco, pcmIsScoConnected, pcmRequestBluetoothPermission } from '@/uni_modules/xiaozhi-pcm-audio'
 // #endif
 
+// 听筒/扬声器切换：只有 Android 的 index.uts 导出这个符号，iOS/鸿蒙没有。
+// 条件编译单独 import，避免打包时报「找不到导出」。
+// #ifdef APP-ANDROID
+import { pcmSetSpeakerphone } from '@/uni_modules/xiaozhi-pcm-audio'
+// #endif
+
 // 上行采集：16kHz 单声道 16bit，60ms 一帧 = 16k * 2 * 0.06 = 1920 字节（960 样本）
 export const CAPTURE_SAMPLE_RATE = 16000
 export const FRAME_DURATION = 60
@@ -180,6 +186,18 @@ export class PcmPlayer {
 	isScoConnected() : boolean {
 		// #ifdef APP-ANDROID
 		return pcmIsScoConnected()
+		// #endif
+		// #ifndef APP-ANDROID
+		return false
+		// #endif
+	}
+
+	// 通话中切听筒/扬声器。true=扬声器，false=听筒。
+	// 只有 Android 走 setSpeakerphoneOn（联动麦克风）；iOS/鸿蒙暂未实现，恒返回 false。
+	// 上层照常调用不用判平台。
+	setSpeakerphone(on : boolean) : boolean {
+		// #ifdef APP-ANDROID
+		return pcmSetSpeakerphone(on)
 		// #endif
 		// #ifndef APP-ANDROID
 		return false

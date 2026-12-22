@@ -128,3 +128,18 @@ export type PcmIsScoConnected = () => boolean
  * 只发请求不等结果，结果由 js 侧轮询（和麦克风权限一样的模式）。
  */
 export type PcmRequestBluetoothPermission = () => void
+
+/**
+ * 切换听筒/扬声器（仅 Android 实现；iOS、鸿蒙暂未实现返回 false）
+ *
+ * Android：通话模式（MODE_IN_COMMUNICATION）下 setSpeakerphoneOn 会联动切换麦克风：
+ * true = 扬声器，系统自动用顶部麦 + AEC 消除外放回声；false = 听筒，用底部主麦。
+ * 不需要单独切麦克风，一个接口搞定。
+ *
+ * 连着蓝牙耳机时蓝牙是唯一输出，这个切换对蓝牙无效（声音照旧从蓝牙出）。
+ * 但调用本身安全，不会崩；上层按钮照常工作即可。
+ *
+ * @param on true 切扬声器，false 切听筒
+ * @returns 是否成功下发（部分机型无听筒/无权限时可能失败）
+ */
+export type PcmSetSpeakerphone = (on : boolean) => boolean

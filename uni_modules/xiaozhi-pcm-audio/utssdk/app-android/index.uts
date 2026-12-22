@@ -9,7 +9,7 @@
  * 否则会报「参数类型不匹配：实际类型为 'Number'，预期类型为 'Int'」。
  */
 
-import { PcmStartCapture, PcmRead, PcmStopCapture, PcmStartPlayer, PcmWrite, PcmStopPlayer, PcmDiagnostics, PcmRequestPermission, PcmHasPermission, PcmPeak, PcmSwitchToVoiceComm, PcmReopen, PcmPlayerDiag, PcmPrepareSco, PcmIsScoConnected, PcmRequestBluetoothPermission } from '../interface.uts'
+import { PcmStartCapture, PcmRead, PcmStopCapture, PcmStartPlayer, PcmWrite, PcmStopPlayer, PcmDiagnostics, PcmRequestPermission, PcmHasPermission, PcmPeak, PcmSwitchToVoiceComm, PcmReopen, PcmPlayerDiag, PcmPrepareSco, PcmIsScoConnected, PcmRequestBluetoothPermission, PcmSetSpeakerphone } from '../interface.uts'
 
 import AudioRecord from 'android.media.AudioRecord'
 import AudioTrack from 'android.media.AudioTrack'
@@ -111,11 +111,13 @@ function enterCommMode() {
 		am.setMode(AudioManager.MODE_IN_COMMUNICATION)
 	} catch (e) {
 	}
-	// 蓝牙连着就不抢路由；只有纯扬声器/听筒场景才强制外放，避免声音从听筒出
+	// 蓝牙连着就不抢路由，交给 SCO；非蓝牙场景显式切到听筒（默认听筒）。
+	// 之前这里强制 true 外放，导致 UI 默认听筒时实际从扬声器出、按钮第一次点没变化。
+	// 用户点按钮切扬声器由 pcmSetSpeakerphone 单独下发。
 	btAudioDetected = detectBluetoothAudio(am)
 	if (!btAudioDetected) {
 		try {
-			am.setSpeakerphoneOn(true)
+			am.setSpeakerphoneOn(false)
 		} catch (e) {
 		}
 	}
@@ -182,10 +184,33 @@ export const pcmIsScoConnected : PcmIsScoConnected = function () : boolean {
 	}
 }
 
+// 听筒/扬声器切换：默认听筒（enterCommMode 里非蓝牙场景 setSpeakerphoneOn(false)），
+// 所以初值 false。这个变量只用于诊断串回显，真实状态以系统 AudioManager 为准。
+let speakerphoneOn : boolean = false
+
+// 通话中切听筒/扬声器。通话模式下 setSpeakerphoneOn 会联动切换麦克风：
+// true = 扬声器 + 顶部麦 + AEC，false = 听筒 + 底部主麦，不用单独切麦克风。
+// 连着蓝牙时 SCO 是唯一输出，这个调用对蓝牙无效但安全，不会崩。
+// setSpeakerphoneOn 返回 void，没有失败信号；能走到这里就算下发成功，
+// 个别机型不支持时系统内部忽略，诊断串 spk= 回显的是下发值而非真实路由。
+export const pcmSetSpeakerphone : PcmSetSpeakerphone = function (on : boolean) : boolean {
+	speakerphoneOn = on
+	const am = getAudioManager()
+	if (am == null) return false
+	try {
+		am.setSpeakerphoneOn(on)
+		return true
+	} catch (e) {
+		return false
+	}
+}
+
 // 挂断后必须退回普通模式，否则系统会一直按通话策略处理音频，
 // 别的 App 放音乐/打电话都会不正常。
 function leaveCommMode() {
 	commModeEntered = false
+	// 下次拨号默认走听筒，诊断初值和 UI 默认值对齐
+	speakerphoneOn = false
 	const am = getAudioManager()
 	if (am == null) return
 	// 停 SCO 并清标志，否则下次拨号 pcmPrepareSco 会因 scoRequested=true 直接跳过
@@ -735,7 +760,8 @@ export const pcmPlayerDiag : PcmPlayerDiag = function () : string {
 	}
 	// bt= 有没有检测到蓝牙，sco= SCO 链路是否已真正连通。
 	// 首句丢字排查：bt=1 但 sco=0 时建轨 → 首句必撞路由切换，等 sco=1 再建轨才对。
-	const scoInfo = ' bt=' + (btAudioDetected ? 1 : 0) + ' sco=' + (pcmIsScoConnected() ? 1 : 0)
+	const scoInfo = ' bt=' + (btAudioDetected ? 1 : 0) + ' sco=' + (pcmIsScoConnected() ? 1 : 0) +
+		' spk=' + (speakerphoneOn ? 1 : 0)
 	// 注意 uts 的可空收窄：这里先判空返回，再往下用，别用三元表达式拼
 	if (t == null) {
 		return 'none rate=' + trackRate + ' ch=' + trackChannels + scoInfo +
