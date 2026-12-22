@@ -2,6 +2,12 @@
 import { pcmStartCapture, pcmRead, pcmStopCapture, pcmStartPlayer, pcmWrite, pcmStopPlayer, pcmRequestPermission, pcmHasPermission, pcmPeak, pcmSwitchToVoiceComm, pcmReopen, pcmDiagnostics, pcmPlayerDiag } from '@/uni_modules/xiaozhi-pcm-audio'
 // #endif
 
+// SCO 链路接口只在 Android 有意义；iOS/Harmony 的 index.uts 没导出这几个符号，
+// 所以条件编译单独 import，避免打包时报「找不到导出」。
+// #ifdef APP-ANDROID
+import { pcmPrepareSco, pcmIsScoConnected, pcmRequestBluetoothPermission } from '@/uni_modules/xiaozhi-pcm-audio'
+// #endif
+
 // 上行采集：16kHz 单声道 16bit，60ms 一帧 = 16k * 2 * 0.06 = 1920 字节（960 样本）
 export const CAPTURE_SAMPLE_RATE = 16000
 export const FRAME_DURATION = 60
@@ -24,6 +30,13 @@ function delay(ms : number) : Promise<void> {
 // 插件只负责发请求，结果在这里轮询，避免原生线程回调 js。
 export async function requestMicPermission() : Promise<boolean> {
 	// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+	// 蓝牙权限和麦克风权限一起申请：Android 12+ 上 BLUETOOTH_CONNECT 是危险权限，
+	// 不申请的话 call 页拉 SCO 会抛 SecurityException、首句照样丢字。
+	// 必须放在「已有录音权限就 return」之前——老用户麦克风权限早就给了，
+	// 但蓝牙权限可能从没申请过，放后面就永远跳过了。只发请求不等结果。
+	// #ifdef APP-ANDROID
+	pcmRequestBluetoothPermission()
+	// #endif
 	if (pcmHasPermission()) {
 		console.log('[mic] 已有录音权限')
 		return true
@@ -150,6 +163,28 @@ export class PcmCapture {
 export class PcmPlayer {
 	private started : boolean = false
 	lastError : string = ''
+
+	// 建轨前调用：蓝牙场景下主动拉起 SCO 链路。返回是否检测到蓝牙音频。
+	// 非 Android 平台恒为 false（iOS 的 AVAudioSession 自己管路由，不需要这套）。
+	prepareSco() : boolean {
+		// #ifdef APP-ANDROID
+		return pcmPrepareSco()
+		// #endif
+		// #ifndef APP-ANDROID
+		return false
+		// #endif
+	}
+
+	// SCO 链路是否真正连通。js 侧建轨前轮询这个，等它返回 true 再建轨+预热，
+	// 避免首句 TTS 撞在蓝牙路由切换的瞬态上（手机先出一个字、切蓝牙后缺字）。
+	isScoConnected() : boolean {
+		// #ifdef APP-ANDROID
+		return pcmIsScoConnected()
+		// #endif
+		// #ifndef APP-ANDROID
+		return false
+		// #endif
+	}
 
 	// sampleRate / channels 必须和服务端 hello 回显严格一致，否则会变调或失真。
 	// 裸 PCM 没有容器头，播放器只能按回显值建轨。

@@ -98,3 +98,33 @@ export type PcmHasPermission = () => boolean
  * 避免原生线程回调 js 带来的跨线程问题。
  */
 export type PcmRequestPermission = () => void
+
+/**
+ * 主动拉起蓝牙 SCO 链路（仅 Android 有意义，其余端返回 false）
+ *
+ * 蓝牙耳机下的 STREAM_VOICE_CALL 走 SCO，而 SCO 是「按需异步建立」的：
+ * 不主动 startBluetoothSco，系统要等检测到有下行数据流才建链，几百毫秒到一两秒。
+ * 首句 TTS 正好撞在这条链路的建立+路由切换上，表现成「手机先出一个字、
+ * 再切到蓝牙、蓝牙这段还缺字」。必须在建轨+喂预热静音之前把 SCO 拉起来。
+ *
+ * @returns 当前是否连着蓝牙音频（true 表示已发出 SCO 连接请求，需再轮询 pcmIsScoConnected）
+ */
+export type PcmPrepareSco = () => boolean
+
+/**
+ * 蓝牙 SCO 链路是否已基本建好（仅 Android 有意义）
+ *
+ * UTS 编译器不支持 getDevicesForType，isBluetoothScoOn 又调完就恒 true，
+ * 所以用「SCO 请求已发出 + 经过足够时间（1.5s）」近似判断。
+ * js 侧建轨前轮询这个，避免首句撞路由切换。
+ */
+export type PcmIsScoConnected = () => boolean
+
+/**
+ * 申请蓝牙权限（仅 Android 12+/API 31+ 有意义）
+ *
+ * BLUETOOTH_CONNECT 是危险权限，不动态申请的话 startBluetoothSco /
+ * getDevicesForType 会抛 SecurityException，SCO 链路起不来，首句照样丢字。
+ * 只发请求不等结果，结果由 js 侧轮询（和麦克风权限一样的模式）。
+ */
+export type PcmRequestBluetoothPermission = () => void

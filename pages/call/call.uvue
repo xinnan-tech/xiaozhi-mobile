@@ -97,6 +97,8 @@
 	// startAudio 重入锁：onConnected 一旦被回调两次（重连、hello 重复），
 	// 会同时起两个播放器和两个采集定时器，上行数据翻倍、互相抢音频设备。
 	let audioStarting = false
+	// 首帧下行音频的诊断打点开关，每次通话只打一次，避免每帧刷屏
+	let firstFrameLogged = false
 	// 回声兜底开关：AEC 正常时保持全双工（false）；如果真机上仍能听到「助手刚说的话
 	// 被当成用户输入又上传」，把它改成 true —— 助手说话期间不发上行帧。
 	// 纯 JS 常量，热更新即可生效，不需要重新打包。
@@ -194,19 +196,54 @@
 			console.log('[audio] iOS 跳过 JS 预热（Swift 看门狗自保首句）')
 			return
 		}
+		// 蓝牙场景预热加长：SCO 链路即使已连通，头几帧音频过去时仍有一次稳定过程，
+		// 12 帧（约 360ms）压不住，首句还是缺字。翻倍到 30 帧把这段瞬态彻底耗掉。
+		let frames = 12
+		try {
+			if (p.isScoConnected()) frames = 30
+		} catch (e) {
+		}
 		const silence = new ArrayBuffer(2880)
-		for (let i = 0; i < 12; i++) {
+		for (let i = 0; i < frames; i++) {
 			p.write(silence)
 			await delay(30)
 		}
-		console.log('[audio] 预热完成 ' + p.diagnostics())
+		console.log('[audio] 预热完成 frames=' + frames + ' ' + p.diagnostics())
 	}
 
-	// 进页面就建轨 + 预热，拨号前完成。这样 AudioTrack 首次 play() 和
-	// enterCommMode 的路由切换瞬态都消耗在没人听的阶段，首句 TTS 到达时无缝播放。
+	// 进页面就建轨 + 预热，拨号前完成。
+	// 蓝牙场景关键：必须先主动拉起 SCO 并等链路真正连通，再建轨+预热。
+	// 否则首句 TTS 撞在 SCO 异步建链的路由切换上——手机先出一个字、
+	// 切到蓝牙后这段还缺字。路由切换的瞬态全部消耗在没人听的预热静音里。
 	async function initPlayer() : Promise<boolean> {
 		console.log('[audio] 预初始化播放器开始')
 		const newPlayer = new PcmPlayer()
+		// 建轨前拉 SCO：检测蓝牙 + 主动连接。必须在 start() 之前，顺序反了链路起不来。
+		let hasBt = false
+		try {
+			hasBt = newPlayer.prepareSco()
+		} catch (e) {
+			console.log('[audio] prepareSco 异常（忽略，按无蓝牙继续）')
+		}
+		if (hasBt) {
+			console.log('[audio] 检测到蓝牙耳机，等待 SCO 链路连通...')
+			let waited = 0
+			let connected = false
+			// 【必须大于原生 pcmIsScoConnected 的判定阈值】之前 JS 2000ms /
+			// 原生 2500ms，等待必然超时、永远走不到 SCO 连通分支，预热也加不长。
+			// 现在原生 1500ms 判定、JS 最多 3000ms，超时就按当前路由继续。
+			while (waited < 3000) {
+				try {
+					connected = newPlayer.isScoConnected()
+				} catch (e) {
+					connected = false
+				}
+				if (connected) break
+				await delay(60)
+				waited = waited + 60
+			}
+			console.log('[audio] SCO 等待结果 connected=' + connected + ' waited=' + waited + 'ms')
+		}
 		const ok = newPlayer.start(PLAY_SAMPLE_RATE, 1)
 		console.log('[audio] 预初始化建轨返回 ' + ok)
 		if (!ok) {
@@ -220,7 +257,7 @@
 		return true
 	}
 
-	onMounted(() => {
+	onMounted(async () => {
 		const target = bootTarget
 		if (target == null) {
 			status.value = 'error'
@@ -232,10 +269,16 @@
 			setSubtitle('还没设置 OTA 地址，请回角色设置里填写后再拨号', false)
 			return
 		}
-		// 预热和网络握手并行：发起预热后立刻拨号，不串行等待。
-		// OTA 请求 + WS 连接通常几百毫秒以上，足够吃掉预热时间；
-		// startAudio 里会 await 这个任务，确保首句 TTS 到达时播放器已稳态。
+		// 【蓝牙修复】必须串行：先完成 SCO 建链 + 建轨 + 预热，再拨号。
+		// 之前并行是为了省几百毫秒握手时间，但蓝牙 SCO 建链要 1~2 秒，
+		// WS 一连上服务端立刻推首句 TTS，onAudio 里 player 还是 null，
+		// 首句前 1.7 秒的 PCM 被直接丢掉——表现就是「完全听不到开头」。
+		// 宁可接通慢 2 秒，也不能丢首句。
+		status.value = 'connecting'
+		setSubtitle('正在接通…', false)
 		playerWarmPromise = initPlayer()
+		const warmOk = await playerWarmPromise
+		if (hungUp || !warmOk) return
 		startCall(target.address, target.mac)
 	})
 
@@ -283,6 +326,12 @@
 				if (target == null || frame.byteLength <= 0) return
 				// 服务端下发的是裸 PCM（16bit 小端），直接灌给 AudioTrack，不解码、不重采样
 				target.write(frame)
+				// 首帧诊断：只打一次，确认首句到底有没有写进播放缓冲、路由/音量状态如何。
+				// 排查「听不到」时看这行：wrote 应该在涨、started=1、vol 非 0。
+				if (!firstFrameLogged) {
+					firstFrameLogged = true
+					console.log('[play] 首帧 ' + target.diagnostics())
+				}
 			}
 		})
 
@@ -459,6 +508,7 @@
 		// 挂断时把重入锁一起清掉：startAudio 可能还卡在 await 权限/延时里，
 		// 不清的话下一次拨号会被「正在启动」的判断挡住
 		audioStarting = false
+		firstFrameLogged = false
 		if (micTimer != 0) {
 			clearInterval(micTimer)
 			micTimer = 0

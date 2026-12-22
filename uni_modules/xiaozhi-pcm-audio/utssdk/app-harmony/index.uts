@@ -387,7 +387,10 @@ function onWriteData(buffer : ArrayBuffer) : number {
 }
 
 export const pcmStartPlayer : PcmStartPlayer = function (sampleRate : number, channels : number) : boolean {
-  if (renderer !== null) return true
+  // createAudioRenderer 是异步的：create 回调没回来之前 renderer 还是 null，
+  // 但 playRequested 已置位。这时重复调用必须挡掉，否则会创建第二个 renderer，
+  // 两个 writeData 回调抢同一份队列，声音断断续续。
+  if (renderer !== null || playRequested) return true
   playRequested = true
   playError = ''
   playRate = sampleRate
@@ -417,6 +420,9 @@ export const pcmStartPlayer : PcmStartPlayer = function (sampleRate : number, ch
       if (err || r === undefined) {
         const code = err ? err.code : -1
         playError = 'create=' + code
+        // 创建失败必须清掉请求标志，否则下次 pcmStartPlayer 会被
+        // 「playRequested 已置位」挡掉，永远无法重试。
+        playRequested = false
         console.error(TAG + ' 播放创建失败 ' + code)
         return
       }
@@ -445,8 +451,14 @@ export const pcmStartPlayer : PcmStartPlayer = function (sampleRate : number, ch
 }
 
 // 同步写：复制一份入队，避免 JS 侧 ArrayBuffer 复用后数据错乱
+//
+// 【首句丢字修复】不能因为 renderer 还没创建好就 return。
+// createAudioRenderer 是异步回调，而 JS 侧进页面就建轨 + 预热 12 帧静音，
+// 旧代码这段静音全被丢掉；服务端首句 TTS 到达时若回调还没回来，同样被丢。
+// 现在只要 playRequested 就先入队，renderer 一旦 start，writeData 回调
+// 自然会把队列里的数据取走——预热和首句都不再依赖异步回调的时序。
 export const pcmWrite : PcmWrite = function (pcm : ArrayBuffer) : void {
-  if (renderer === null) return
+  if (!playRequested) return
   const len = pcm.byteLength
   if (len <= 0) return
   const data = pcm.slice(0)
@@ -504,8 +516,10 @@ export const pcmPlayerDiag : PcmPlayerDiag = function () : string {
       state = 0
     }
   }
-  return 'state=' + state + ' play=' + play + ' rate=' + playRate +
-    ' ch=' + playChannels + ' wrote=' + playWrote +
+  return 'state=' + state + ' play=' + play +
+    ' ready=' + (renderer !== null ? 1 : 0) + ' req=' + (playRequested ? 1 : 0) +
+    ' rate=' + playRate + ' ch=' + playChannels +
+    ' queued=' + playBytes + 'B wrote=' + playWrote +
     'B fail=0 underrun=' + playUnderrun +
     (playError.length > 0 ? (' failMsg=' + playError) : '')
 }

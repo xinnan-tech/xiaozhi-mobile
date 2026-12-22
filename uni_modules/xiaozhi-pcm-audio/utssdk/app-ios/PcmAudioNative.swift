@@ -615,27 +615,42 @@ public class PcmAudioNative {
         // AVAudioEngine 打断；如果在 start 之后才调用，engine.isRunning 仍然报 true，
         // 但渲染线程已经死了 —— 现象就是 node=true / engine=true / 数据在写 / 没声音。
         //
-        // 现在模式已经是 videoChat（默认外放），这一步通常就是空操作，不会再产生路由变更；
-        // 留着是兜底，并且把结果记进诊断串（ovr=），失败时能直接看到错误码。
+        // 现在模式是 videoChat（默认外放），纯扬声器场景这一步是空操作；
+        // 但蓝牙连着时 currentRoute 里没有 builtInSpeaker，旧代码就会调
+        // overrideOutputAudioPort(.speaker) 硬抢回扬声器——这正是蓝牙首句丢字的根因。
+        // 16:45 那版日志里 wd=1 / 重建前 54 个 buffer 被丢，就是这么来的。
         //
-        // 而且「空操作」并不保险。16:45 那版日志里 wd=1：首帧播放器建好之后渲染线程
-        // 还是死了，被看门狗拆掉重建才出声，代价是重建前写进去的 54 个 buffer
-        // （约 1.2 秒）被丢掉，第一句话开头被砍掉一小段。
-        // 既然 videoChat 模式下当前路由基本已经在外放，就干脆不调这个 API，
-        // 把「路由变更打死渲染线程」这个变量彻底去掉。只在真的不在外放时才切。
+        // 原则：外部输出（蓝牙/耳机）一律不碰路由；只有纯听筒才切外放。
+        // 结果记进诊断串（ovr=），能直接看到当前走的是哪条路由。
         let outs = AVAudioSession.sharedInstance().currentRoute.outputs
-        let onSpeaker = outs.contains { $0.portType == .builtInSpeaker }
-        if onSpeaker {
-            overrideDesc = "skip"
-        } else {
+        // 只要当前路由上挂着任何非内置输出（蓝牙 HFP/A2DP/LE、有线耳机、CarPlay、USB），
+        // 就绝对不能 overrideOutputAudioPort(.speaker)。
+        // 这个 API 会强制把输出抢回扬声器并触发一次路由变更，而路由变更会打断
+        // AVAudioEngine 的渲染线程：engine.isRunning/node.isPlaying 都还报 true，
+        // 数据照写在排，但一个 buffer 都不渲染——看门狗 8 帧后拆掉重建，
+        // 重建前写进去的那批 PCM 全丢，表现就是「首句开头被砍掉」。
+        // Android 侧同类问题已验证：连蓝牙时抢路由必然出事。iOS 同一原则。
+        let externalPorts = outs.filter {
+            $0.portType != .builtInSpeaker && $0.portType != .builtInReceiver
+        }
+        if !externalPorts.isEmpty {
+            // 蓝牙/耳机场景：路由交给系统（setCategory 已带 .allowBluetooth），
+            // 不碰 override。诊断串记下实际路由，方便核对是否真的走在蓝牙上。
+            let types = externalPorts.map { $0.portType.rawValue }.joined(separator: ",")
+            overrideDesc = "ext(\(types))"
+        } else if outs.contains(where: { $0.portType == .builtInReceiver }) {
+            // 纯听筒场景才需要切外放：戴耳机时听筒被堵住会完全没声。
             do {
                 try AVAudioSession.sharedInstance().overrideOutputAudioPort(.speaker)
-                overrideDesc = "ok(\(outs.first?.portType.rawValue ?? "?"))"
+                overrideDesc = "receiver->speaker"
             } catch {
                 let nse = error as NSError
                 overrideDesc = "err \(nse.domain)#\(nse.code)"
                 print("[pcm-ios] 切换外放失败: \(error)")
             }
+        } else {
+            // 已经是内置扬声器，空操作
+            overrideDesc = "skip"
         }
 
         // mixer -> outputNode 这条连接由 AVAudioEngine 自己建，这里不要手动重连。
