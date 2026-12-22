@@ -121,9 +121,13 @@
 	let timer = 0
 	// 静音监测定时器：麦克风一直没声音时给用户提示、并自动换一次采集源
 	let micTimer = 0
-	// 进入说话态的时刻。全双工后 speaking 只影响 UI 波形，上行照发；
-	// 这个时间戳只用于「服务端漏发 tts stop 时把 UI 从说话态放出来」的硬上限。
-	let speakingSince = 0
+	// 波形/说话态由「最近一帧下行 PCM 的到达时间」驱动，不再依赖服务端 tts start/stop。
+	// 只要还在收音频帧就保持说话态；停帧超过阈值才放出来。彻底规避长语音被固定超时误切。
+	const playingAudio = ref(false)
+	let lastAudioFrameAt = 0
+	// 停帧超过这个时长才认定播完。600ms 能扛住网络抖动和句子间停顿，又不会播完还一直动。
+	const AUDIO_IDLE_MS = 600
+	let audioWatchTimer = 0
 	let hungUp = false
 	// 返回键确认弹窗：安卓返回键不再直接挂断，先弹这个问一句
 	const hangupAskVisible = ref(false)
@@ -161,16 +165,18 @@
 		'wave-bar wave-h-3 wave-d-1', 'wave-bar wave-h-4 wave-d-2', 'wave-bar wave-h-3 wave-d-3', 'wave-bar wave-h-2 wave-d-4'
 	]
 
-	const isSpeaking = computed(() : boolean => status.value === 'speaking')
+	// 波形只看「有没有下行音频在播」，跟服务端 tts 状态和固定超时彻底解耦
+	const isSpeaking = computed(() : boolean => playingAudio.value)
 	const showTimer = computed(() : boolean => status.value === 'listening' || status.value === 'speaking')
 
 	const statusLabel = computed(() : string => {
 		const value = status.value
 		if (value === 'connecting') return '正在接通'
-		if (value === 'speaking') return '正在说话'
-		if (value === 'listening') return '正在聆听'
 		if (value === 'error') return '连接失败'
-		return '已断开'
+		if (value === 'closed') return '已断开'
+		// 「正在说话」跟波形同源：只由真实音频播放驱动，长语音全程都显示说话态
+		if (status.value === 'speaking' || playingAudio.value) return '正在说话'
+		return '正在聆听'
 	})
 
 	const dotClass = computed(() : string => {
@@ -365,14 +371,19 @@
 			},
 			onSpeaking: (speaking : boolean) => {
 				if (status.value === 'error' || status.value === 'closed') return
+				// status 仍跟随服务端 tts 事件，但只用于「状态」语义；波形不再由它驱动。
+				// 服务端提前发 stop 时音频可能还在播，状态胶囊用 playingAudio 兜底，
+				// 不会提前变回「正在聆听」，波形更不会中途定格。
 				status.value = speaking ? 'speaking' : 'listening'
-				// 只在进入说话态时打点，不能每次收下行帧都刷（那样硬上限永远不触发）
-				if (speaking) speakingSince = Date.now()
 			},
 			onAudio: (frame : ArrayBuffer) => {
-				// 全双工：下行音频只管灌播放器，不再刷新状态时间戳、不掐上行。
+				// 全双工：下行音频只管灌播放器，不掐上行。
 				const target = player
 				if (target == null || frame.byteLength <= 0) return
+				// 每收到一帧真实下行音频，就把「最后出声时间」往前推，并点亮说话态。
+				// 波形和状态胶囊都认这个时间戳，服务端 tts 事件只是语义补充、不再决定动画。
+				lastAudioFrameAt = Date.now()
+				playingAudio.value = true
 				// 服务端下发的是裸 PCM（16bit 小端），直接灌给 AudioTrack，不解码、不重采样
 				target.write(frame)
 				// 首帧诊断：只打一次，确认首句到底有没有写进播放缓冲、路由/音量状态如何。
@@ -471,6 +482,9 @@
 			}
 			console.log('[audio] 播放器就绪（复用预热实例）')
 
+			// 波形看门狗和采集同生命周期：说话态从现在起由下行帧驱动
+			startAudioWatch()
+
 			silentSeconds = 0
 			silentStep = 0
 			// 累计真正推给 WS 的帧数：区分「采集没出帧」和「帧出了但没发出去」
@@ -558,6 +572,7 @@
 		// 不清的话下一次拨号会被「正在启动」的判断挡住
 		audioStarting = false
 		firstFrameLogged = false
+		stopAudioWatch()
 		if (micTimer != 0) {
 			clearInterval(micTimer)
 			micTimer = 0
@@ -577,13 +592,29 @@
 		elapsed.value = 0
 		timer = setInterval(() => {
 			elapsed.value = elapsed.value + 1
-			// 说话态兜底：只管 UI。服务端漏发 tts stop 时，说话态会一直挂着（波形不停、
-			// 状态显示「正在说话」）。全双工下行不影响上行，这里纯粹是把 UI 放出来。
-			// 阈值取 15 秒，远长于正常 TTS 句子，避免长句说到一半被误切成聆听。
-			if (status.value === 'speaking' && speakingSince > 0 && Date.now() - speakingSince > 15000) {
-				status.value = 'listening'
-			}
 		}, 1000)
+	}
+
+	// 波形看门狗：每 200ms 检查一次，距最后一帧下行音频超过 AUDIO_IDLE_MS 就熄灭说话态。
+	// 判断依据是「真实收到的音频帧」，不是 tts 事件、更不是固定超时——长语音全程有帧，
+	// 就全程亮着；只有真正停帧（播完/断流）才停波形，和声音严格同步。
+	function startAudioWatch() {
+		stopAudioWatch()
+		audioWatchTimer = setInterval(() => {
+			if (lastAudioFrameAt <= 0 || !playingAudio.value) return
+			if (Date.now() - lastAudioFrameAt >= AUDIO_IDLE_MS) {
+				playingAudio.value = false
+			}
+		}, 200)
+	}
+
+	function stopAudioWatch() {
+		if (audioWatchTimer != 0) {
+			clearInterval(audioWatchTimer)
+			audioWatchTimer = 0
+		}
+		lastAudioFrameAt = 0
+		playingAudio.value = false
 	}
 
 	function stopTimer() {
