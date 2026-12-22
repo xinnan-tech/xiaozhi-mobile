@@ -649,7 +649,7 @@
 	}
 </script>
 
-<style lang="scss" scoped>
+<style scoped>
 	.call-page {
 		position: relative;
 		display: flex;

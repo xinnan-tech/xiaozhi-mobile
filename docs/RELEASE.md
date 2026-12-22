@@ -79,7 +79,6 @@ Actions 页面上这次 run 的步骤应该依次是绿的：
 1. 看「云打包」步骤的日志末尾。出现 `You have packed many times today` 就是 **DCloud 今天的打包次数用完了**，隔天再跑，不是代码问题。
 2. 看「取回 apk」步骤。工作流会直接提示是不是配额问题。
 3. 看「校验 tag 与版本号一致」这步。tag 名和 versionName 对不上就会在这里停。
-4. 云打包步骤里出现过「请安装compile-dart-sass插件后重试」是正常的——HBuilderX 会自己从插件市场装上再重跑一次，成功就行。
 
 ## 五、两条发版路径
 

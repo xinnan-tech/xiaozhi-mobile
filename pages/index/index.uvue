@@ -805,7 +805,7 @@
 	}
 </script>
 
-<style lang="scss" scoped>
+<style scoped>
 	.voice-container {
 		display: flex;
 		flex-direction: column;
@@ -989,7 +989,7 @@
 		background-color: #2fc65b;
 	}
 
-	// uvue 只认单 class 选择器，不能写 `.avatar-check text` 这种后代选择器
+	/* uvue 只认单 class 选择器，不能写 `.avatar-check text` 这种后代选择器 */
 	.avatar-check-icon {
 		color: #fff;
 		font-size: 13px;
@@ -1064,7 +1064,7 @@
 		font-size: 12px;
 	}
 
-	// text 默认就独占一行，uvue 的 display 只支持 flex/none，写 block 会报错
+	/* text 默认就独占一行，uvue 的 display 只支持 flex/none，写 block 会报错 */
 	.field-error {
 		margin-top: 10px;
 		color: #ff5b5b;

@@ -77,7 +77,7 @@
 	}
 </script>
 
-<style lang="scss" scoped>
+<style scoped>
 	.cd-mask {
 		position: fixed;
 		left: 0;
