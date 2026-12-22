@@ -52,6 +52,9 @@
 							<view class="restore-entry" @tap="askRestore">
 								<text class="restore-label">恢复示例数据</text>
 							</view>
+							<view v-if="appVersion.length > 0" class="version-entry">
+								<text class="version-label">v{{ appVersion }}</text>
+							</view>
 						</view>
 					</swiper-item>
 				</swiper>
@@ -181,6 +184,8 @@
 	}
 
 	const teachers = ref<Teacher[]>(buildDefaultTeachers())
+	// 版本号：manifest.json 的 versionName
+	const appVersion = ref('')
 	const avatarOptions = ref<string[]>(DEFAULT_AVATARS.slice(0))
 	const currentIndex = ref(0)
 	const lastTeacherIndex = ref(0)
@@ -719,6 +724,10 @@
 
 	onMounted(() => {
 		loadFromStorage()
+		const info = uni.getAppBaseInfo()
+		if (info != null && info.appVersion != null) {
+			appVersion.value = info.appVersion
+		}
 	})
 
 	// A/B 测试：iOS 滑动卡顿优化验证。把四个默认角色图临时指向 test 下的压缩图，
@@ -1441,11 +1450,29 @@
 		align-items: center;
 		justify-content: center;
 		min-height: 32px;
+		padding-top: 8px;
 	}
 
 	.restore-label {
 		color: #777c82;
 		font-size: 13px;
+	}
+
+	.version-entry {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		min-height: 20px;
+		margin-top: 4px;
+		padding-top: 6px;
+		border-top-width: 1px;
+		border-top-color: #1c1e20;
+		border-top-style: solid;
+	}
+
+	.version-label {
+		color: #55595e;
+		font-size: 12px;
 	}
 
 	@keyframes ring-pulse {
