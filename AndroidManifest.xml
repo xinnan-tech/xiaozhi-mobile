@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+	Android 9+（targetSdkVersion >= 28）默认拦截 http 明文请求,
+	小智服务OTA同时支持http / https, 此处解除限制。
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+	xmlns:tools="http://schemas.android.com/tools"
+	package="com.xinnan.mobile">
+	<application android:usesCleartextTraffic="true" />
+</manifest>
