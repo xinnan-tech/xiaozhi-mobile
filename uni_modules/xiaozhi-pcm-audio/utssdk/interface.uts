@@ -36,14 +36,29 @@ export type PcmStopCapture = () => void
 export type PcmStartPlayer = (sampleRate : number, channels : number) => boolean
 
 /**
- * 写入一帧 PCM，非阻塞，**不丢数据**
+ * 写入一帧 PCM，非阻塞
  *
- * 塞不下的字节会整块留在原生侧的待写队列里，下次调用先补写，保证字节严格连续。
- * （早期版本是「塞不下就丢」，连续提示音上丢一帧会表现为中间被掐掉一截、
- * 后续内容整体提前，听感像被挤压/裁剪，所以改成了排队不丢。）
- * 仍然不会阻塞 JS 主线程：上层是 setInterval 轮询驱动的。
+ * 各端行为**不一样**，都不要阻塞 JS 主线程（上层是 setInterval 轮询驱动的）：
+ * - Android：塞不下的字节留在原生侧待写队列里，下次 pcmWrite 先补写，字节连续。
+ *   队列有上限（约 1.5 秒），超限时丢弃**尚未开始写**的最旧整块；队首已被部分写过时
+ *   不丢（宁可短暂超上限），所以超限不等于一定丢帧；写入返回负数（AudioTrack 拒收）
+ *   时该块整块丢弃并计数。队列里剩余字节可以再调 PcmFlushPending 主动催写。
+ * - 鸿蒙：同样有队列（约 2 秒上限，超了丢最旧整块），由 AudioRenderer 回调取走。
+ * - iOS：没有这个队列，塞不下就丢。
+ * 也就是说：**不保证一个字节都不丢**，连续性只在队列未撑爆时成立。
  */
 export type PcmWrite = (pcm : ArrayBuffer) => void
+
+/**
+ * 立刻把待写队列里剩下的字节往播放缓冲里补写一次（不新增数据）
+ *
+ * 只在 Android 有意义：pcmWrite 发生部分写后，如果这帧恰好是当前句最后一帧，
+ * 剩余字节没有下一次 pcmWrite 来触发补写，会一直留在队列里——表现成句尾不播，
+ * 或拖到下一句第一帧才补出来。上层定时调一次即可。
+ * iOS 没有队列，恒返回 0；鸿蒙的队列由 AudioRenderer 回调自己取走，只回显剩余字节。
+ * @returns 补写后队列里还剩多少字节没写进去
+ */
+export type PcmFlushPending = () => number
 
 /**
  * 停止播放并释放 AudioTrack

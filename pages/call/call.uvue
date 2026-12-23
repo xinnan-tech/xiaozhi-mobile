@@ -59,6 +59,9 @@
 <script lang="ts" setup>
 	import { XiaozhiClient } from '@/services/xiaozhi.uts'
 	import { PcmCapture, PcmPlayer, PLAY_SAMPLE_RATE } from '@/services/pcm-audio.uts'
+	// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+	import { pcmFlushPending } from '@/uni_modules/xiaozhi-pcm-audio'
+	// #endif
 
 	type CallTarget = {
 		name : string
@@ -122,6 +125,9 @@
 	let timer = 0
 	// 静音监测定时器：麦克风一直没声音时给用户提示、并自动换一次采集源
 	let micTimer = 0
+	// 待写队列补写定时器：原生侧只在 pcmWrite 时补写，句尾最后一帧若只写了一部分，
+	// 剩余字节没有下一次 pcmWrite 触发，会一直留在队列里（句尾不播），这里定时催一次。
+	let drainTimer = 0
 	// 累计真正推给 WS 的帧数：区分「采集没出帧」和「帧出了但没发出去」
 	let sentFrames = 0
 	// 被兜底开关挡下的帧数（GATE_UPLINK_ON_TTS=true 时才有值）
@@ -299,9 +305,8 @@
 		}
 		// 必须串行：先起采集，再建轨 + 预热，最后拨号。
 		// 顺序不能反：pcmStartCapture（VOICE_COMMUNICATION + AEC）会触发 HAL 路由重建，
-		// AudioTrack 输出停摆 150–250ms。把它放在最前面，让这段停顿落在 OTA/WS 握手期；
-		// 放到建轨之后就会和首句下行音频撞车，那段时间环形缓冲不排空，直接丢帧。
-		// （实测：顺序错了时首句在 1000Hz 音处被掐掉约 187ms，后续整体提前。）
+		// AudioTrack 输出会停摆 150–250ms；放到建轨之后就会和首句下行音频撞车，
+		// 那段时间缓冲不排空，非阻塞写塞不下只能排队，队列撑爆就丢整帧。
 		status.value = 'connecting'
 		setSubtitle('正在接通…', false)
 		// 采集失败不阻断拨号：startAudio 里发现 capture 为 null 会现场补起一次
@@ -310,7 +315,13 @@
 		}
 		playerWarmPromise = initPlayer()
 		const warmOk = await playerWarmPromise
-		if (hungUp || !warmOk) return
+		if (hungUp) return
+		if (!warmOk) {
+			// 建轨/预热失败就没有可用的通话：采集和 20ms pump 已经在跑，
+			// 这里必须一起收掉，否则麦克风和通话音频模式会一直挂到离开页面。
+			stopAudio()
+			return
+		}
 		startCall(target.address, target.mac)
 	})
 
@@ -323,6 +334,9 @@
 				status.value = 'listening'
 				setSubtitle('你好呀，很高兴见到你，跟我聊天吧~', false)
 				startTimer()
+				// 静音计时/自愈必须等接通后才开始累计：OTA/WS 握手期间本来就没人在说话，
+				// 提前累计会在连接中或首句 TTS 附近触发重建 AudioRecord，再次引起路由重建。
+				startMicWatch()
 				startAudio()
 			},
 			onClosed: (reason : string) => {
@@ -337,6 +351,9 @@
 				if (hungUp) return
 				status.value = 'error'
 				setSubtitle(message, false)
+				// 链路已经不可用：采集、20ms pump、静音计时都得收掉，
+				// 否则麦克风和通话音频模式会一直挂到离开页面。
+				stopAudio()
 			},
 			onUserText: (text : string) => {
 				// 把识别结果直接显示出来：以前这里什么都不做，用户对着手机说话时界面上
@@ -383,6 +400,9 @@
 			console.log('[call] connect 异常：' + describeError(e))
 			status.value = 'error'
 			setSubtitle(describeError(e), false)
+			// 连不上就没有通话：采集已经提前起好，这里必须一起收掉，
+			// 否则麦克风、20ms pump 和通话音频模式会一直挂到离开页面。
+			stopAudio()
 		}
 	}
 
@@ -407,13 +427,8 @@
 		return '语音连接失败，请检查网络后重试'
 	}
 
-	// 音频链路：上行 16k 裸 PCM 直发，下行按服务端回显采样率直接灌 AudioTrack
-	// 采集启动必须**早于**建轨预热：pcmStartCapture 开的是 VOICE_COMMUNICATION 采集源
-	// 并挂 AEC，会触发 HAL 路由重建，AudioTrack 输出会停摆 150–250ms。
-	// 这段停顿必须落在 OTA/WS 握手期，不能和首句下行音频撞在一起——否则那段时间
-	// 环形缓冲不排空，非阻塞写塞不下就会丢帧（原生侧已改成排队不丢，但队列有上限，
-	// 撑爆仍然会丢整帧）。之前采集是在 startAudio() 里才起的，正好和首句撞车，
-	// 这就是「第一次播报被掐掉一截、60 秒后第二次正常」的根因。
+	// 音频链路：上行 16k 裸 PCM 直发，下行按服务端回显采样率直接灌 AudioTrack。
+	// 「采集必须早于建轨」的原因见 onMounted 里的顺序说明，这里不再重复。
 	function startCapture() : boolean {
 		if (capture != null) return true
 		silentSeconds = 0
@@ -446,9 +461,20 @@
 			return false
 		}
 		console.log('[audio] 采集 OK')
+		// 静音监测/自愈不在这里起：采集必须早于建轨（见 onMounted），
+		// 但静音计时和重建 AudioRecord 必须等接通之后，见 startMicWatch()。
+		return true
+	}
 
-		// 麦克风静音监测：一直读不到声音时做底层自愈（不弹任何提示）
-		// 诊断计数：每 5 秒打一次自检行，排查「连上但说话没反应」时看这行
+	// 麦克风静音监测：一直读不到声音时做底层自愈（不弹任何提示）
+	// 诊断计数：每 5 秒打一次自检行，排查「连上但说话没反应」时看这行
+	// 只在 onConnected 之后启动：握手期没人说话，静音秒数会在连接中或首句 TTS 附近
+	// 就攒够 4/8 秒，触发 switchToVoiceComm()/reopen(-1) 重建 AudioRecord，
+	// 再次引起路由重建，可能重新掐掉首句。
+	function startMicWatch() {
+		if (micTimer != 0) return
+		silentSeconds = 0
+		silentStep = 0
 		let diagTick = 0
 		micTimer = setInterval(() => {
 			const current = capture
@@ -481,7 +507,6 @@
 				silentSeconds = 0
 			}
 		}, 1000)
-		return true
 	}
 
 	async function startAudio() {
@@ -537,6 +562,9 @@
 
 			// 波形看门狗和采集同生命周期：说话态从现在起由下行帧驱动
 			startAudioWatch()
+			// 独立补写：原生侧只在 pcmWrite 时补写队列，句尾最后一帧若只写了一部分，
+			// 剩余字节会一直留在队列里（句尾不播），这里定时催写一次。
+			startDrain()
 
 			// 采集正常已在 onMounted 里起好（早于建轨，让路由重建落在握手期）。
 			// 这里只做兜底：预启动失败过、或被外部停掉时现场补起。
@@ -567,6 +595,7 @@
 		audioStarting = false
 		firstFrameLogged = false
 		stopAudioWatch()
+		stopDrain()
 		if (micTimer != 0) {
 			clearInterval(micTimer)
 			micTimer = 0
@@ -579,6 +608,30 @@
 		player = null
 		// 清掉预热任务引用：挂断后若 startAudio 还在等它，不该再拿旧任务去建轨
 		playerWarmPromise = null
+	}
+
+	// 待写队列补写：原生侧（Android）只在 pcmWrite 时补写上一帧没写完的字节，
+	// 如果这帧正好是当前句最后一帧，剩余字节就没有下一次 pcmWrite 来触发，
+	// 会一直留在队列里——句尾不播，或拖到下一句第一帧才补出来。这里每 100ms 催一次。
+	function startDrain() {
+		stopDrain()
+		drainTimer = setInterval(() => {
+			if (player == null) return
+			try {
+				// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+				pcmFlushPending()
+				// #endif
+			} catch (e) {
+				// 原生插件没打进基座时会抛，定时器里抛异常会静默死掉，这里吞掉
+			}
+		}, 100)
+	}
+
+	function stopDrain() {
+		if (drainTimer != 0) {
+			clearInterval(drainTimer)
+			drainTimer = 0
+		}
 	}
 
 	function startTimer() {

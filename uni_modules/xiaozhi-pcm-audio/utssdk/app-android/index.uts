@@ -9,7 +9,7 @@
  * 否则会报「参数类型不匹配：实际类型为 'Number'，预期类型为 'Int'」。
  */
 
-import { PcmStartCapture, PcmRead, PcmStopCapture, PcmStartPlayer, PcmWrite, PcmStopPlayer, PcmDiagnostics, PcmRequestPermission, PcmHasPermission, PcmPeak, PcmSwitchToVoiceComm, PcmReopen, PcmPlayerDiag, PcmSetSpeakerphone } from '../interface.uts'
+import { PcmStartCapture, PcmRead, PcmStopCapture, PcmStartPlayer, PcmWrite, PcmStopPlayer, PcmDiagnostics, PcmRequestPermission, PcmHasPermission, PcmPeak, PcmSwitchToVoiceComm, PcmReopen, PcmPlayerDiag, PcmSetSpeakerphone, PcmFlushPending } from '../interface.uts'
 
 import AudioRecord from 'android.media.AudioRecord'
 import AudioTrack from 'android.media.AudioTrack'
@@ -149,18 +149,20 @@ let trackBuffered : number = 0
 // 太小压不住 play 启动瞬态，太大首句延迟明显。120ms 是稳与快的折中。
 let trackPrimeBytes : number = 0
 
-// ---- 待写队列：保证下行 PCM 一个字节都不丢 ----
+// ---- 待写队列：缓冲满了先排队，而不是当场丢帧 ----
 // 以前 pcmWrite 用非阻塞写且完全忽略返回字节数：缓冲一满，整帧（n==0）或半帧
 // （n<len）就被静默丢掉。连续提示音上丢一帧的表现非常明显——中间像被掐掉一截，
 // 后面的内容整体提前，正是「被挤压/裁剪」的听感来源。
-// 现在塞不下的字节整块留在队列里，下次 pcmWrite 先补写，保证字节严格连续。
+// 现在塞不下的字节整块留在队列里，由下一次 pcmWrite 或 pcmFlushPending 补写，
+// 补写期间字节严格连续。队列有上限、写入返回负数时仍会丢块（见下），并非一个字节都不丢。
 // 仍然用非阻塞写：绝不阻塞 JS 主线程（上层是 setInterval 轮询驱动的）。
 let pendingChunks : ByteBuffer[] = []
 // 队首下标。不用 shift()：它可能返回可空类型，自己用下标推进更稳。
 let pendingHead : number = 0
 let pendingBytes : number = 0
-// 队列上限（字节）：按当前轨道的采样率算约 1.5 秒。超限时丢**最旧的整块**
-// （一整帧 60ms），绝不丢半块——半帧拼接会出咔哒声。
+// 队列上限（字节）：按当前轨道的采样率算约 1.5 秒。超限时丢**尚未开始写的最旧整块**
+// （position()==0，一整帧 60ms）；队首已经被部分写过（position()>0）时不丢——
+// 丢它等于只丢后半截，会在截断处出咔哒声，所以宁可短暂超上限也等它写完。
 let pendingCap : number = 0
 // 诊断计数，三个数一起看就能确认「到底有没有丢音频」：
 // dropped=超限被整块丢弃的字节；partial=发生部分写的次数；retries=补写次数。
@@ -207,7 +209,7 @@ function maybeStartTrack(t : AudioTrack) {
 }
 
 // 把队列里的字节尽量写进 AudioTrack。缓冲满了就停手，字节留在队列里不丢，
-// 等下一次 pcmWrite 再补。单次最多处理若干块，防止极端情况下长时间占用主线程。
+// 等下一次 pcmWrite 或 pcmFlushPending 再补。单次最多处理若干块，防止极端情况下长时间占用主线程。
 function drainPending(t : AudioTrack) {
 	let guard = 0
 	while (guard < 64) {
@@ -665,10 +667,13 @@ export const pcmWrite : PcmWrite = function (pcm : ArrayBuffer) {
 		pendingChunks.push(bb)
 		pendingBytes = pendingBytes + len
 		// 超上限：丢最旧的**整块**（一整帧 60ms），不丢半块——半帧拼接会出咔哒声。
+		// 只丢还没开始写的块（position()==0）；队首已经被部分写过（position()>0）时
+		// 直接停手：丢它等于只丢后半截，截断处会出咔哒声，宁可短暂超上限也等它写完。
 		// 保留至少一块，避免把刚进来的这帧也丢了。
 		while (pendingBytes > pendingCap && pendingCount() > 1) {
 			const old = pendingPeek()
 			if (old == null) break
+			if (old.position() > 0) break
 			const remain = old.remaining()
 			pendingBytes = pendingBytes - remain
 			trackDropped = trackDropped + remain
@@ -679,6 +684,23 @@ export const pcmWrite : PcmWrite = function (pcm : ArrayBuffer) {
 		// 播放器被释放时会抛，忽略
 		trackFail = trackFail + 1
 	}
+}
+
+// 独立的补写入口：pcmWrite 发生部分写后，如果这帧正好是当前句最后一帧，就没有下一次
+// pcmWrite 来触发补写，剩余字节会一直留在队列里——句尾不播，或拖到下一句第一帧才补出来。
+// 上层定时调一次即可（队列为空时直接返回，不产生任何写入）。
+export const pcmFlushPending : PcmFlushPending = function () : number {
+	const t = track
+	if (t == null) return 0
+	if (pendingCount() <= 0) return 0
+	try {
+		trackRetries = trackRetries + 1
+		drainPending(t)
+	} catch (e) {
+		// 播放器被释放时会抛，忽略
+		trackFail = trackFail + 1
+	}
+	return pendingBytes
 }
 
 export const pcmStopPlayer : PcmStopPlayer = function () {
