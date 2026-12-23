@@ -157,6 +157,12 @@
 	// startAudio 重入锁：onConnected 一旦被回调两次（重连、hello 重复），
 	// 会同时起两个播放器和两个采集定时器，上行数据翻倍、互相抢音频设备。
 	let audioStarting = false
+	// startAudio 的取消标记（代数）：stopAudio() 每被调一次就 +1。
+	// startAudio 在 await 预热/重建期间不校验取消的话，onClosed/onError 已经 stopAudio()
+	// 把 capture/player 收掉（它们不会置 hungUp），await 一恢复就会重新 startCapture()，
+	// 断线后麦克风和 20ms pump 常驻。所以每个 await 之后都比对代数，不一致就终止。
+	// 用代数而不是布尔：stopAudio 后若重连再次进 startAudio，旧的布尔值会误杀新一轮。
+	let audioEpoch = 0
 	// 首帧下行音频的诊断打点开关，每次通话只打一次，避免每帧刷屏
 	let firstFrameLogged = false
 	// 回声兜底开关：AEC 正常时保持全双工（false）；如果真机上仍能听到「助手刚说的话
@@ -488,6 +494,13 @@
 				const p = player
 				if (p != null) console.log('[play] ' + p.diagnostics())
 			}
+			// 助手正在播报（或刚收到下行帧）时不能算静音：全双工 + AEC 下外放会把
+			// 上行峰值压到很低（peak<20），超过 4/8 秒的长回复会在播报中途触发
+			// switchToVoiceComm()/reopen(-1) 重建 AudioRecord，引起路由重建、掐断正在播的音频。
+			// 播报期间不累计也不清零（清零等于白等，播完又从 0 攒），更不触发自愈；
+			// 播完恢复正常累计。
+			const speaking = playingAudio.value || (lastAudioFrameAt > 0 && Date.now() - lastAudioFrameAt < AUDIO_IDLE_MS)
+			if (speaking) return
 			if (secPeak < 20) {
 				silentSeconds = silentSeconds + 1
 				// 静音只做底层自愈，不往字幕上弹任何提示。
@@ -521,13 +534,16 @@
 			return
 		}
 		audioStarting = true
+		// 本轮启动的取消标记：await 期间一旦 stopAudio() 被调过（onClosed/onError/挂断），
+		// 代数就变了，恢复后必须立刻终止，不能再补起采集和定时器。
+		const epoch = audioEpoch
 		try {
 			// 等进页面时发起的预热跑完（和网络握手并行，这里通常已经结束，
 			// await 立即返回）。确保首句 TTS 到达前 play 瞬态已消耗掉。
 			const warm = playerWarmPromise
 			if (warm != null) {
 				const warmOk = await warm
-				if (!warmOk || hungUp) {
+				if (!warmOk || hungUp || epoch !== audioEpoch) {
 					audioStarting = false
 					return
 				}
@@ -546,6 +562,13 @@
 				}
 				player = fallback
 				await primePlayer(fallback)
+				// 预热约 360ms：这期间 onClosed/onError 可能已经 stopAudio() 收掉了播放器，
+				// 继续往下就会把麦克风和 pump 重新拉起来，断线后常驻。
+				if (hungUp || epoch !== audioEpoch) {
+					console.log('[audio] 预热期间链路已停，终止启动')
+					audioStarting = false
+					return
+				}
 			} else {
 				// 服务端 hello 回显的采样率和预建默认值不同才重建（极少见）。
 				// 重建同样要重新预热，否则瞬态又回来了。
@@ -556,6 +579,12 @@
 					console.log('[audio] 采样率与预建不同，重建 ' + downRate + '/' + downCh)
 					currentPlayer.restart(downRate, downCh)
 					await primePlayer(currentPlayer)
+					// 同上：预热期间链路可能已停，不能再往下起看门狗和采集
+					if (hungUp || epoch !== audioEpoch) {
+						console.log('[audio] 重建预热期间链路已停，终止启动')
+						audioStarting = false
+						return
+					}
 				}
 			}
 			console.log('[audio] 播放器就绪（复用预热实例）')
@@ -585,7 +614,10 @@
 			// 以前这里只打日志，界面上什么都没发生：通话显示「正在聆听」，但麦克风根本没开，
 			// 用户只会觉得「连上了但说话没反应」。真实故障必须上屏，不能吞掉。
 			setSubtitle('音频启动失败，请重试（' + detail + '）', false)
-			audioStarting = false
+			// 采集早在 onMounted 就预启动了，播放器/看门狗/drain 也可能已经建好：
+			// 任一步抛异常都必须整体收掉，否则麦克风、20ms pump、播放器和定时器
+			// 会一直残留到离开页面。stopAudio() 顺带把 audioStarting 清掉。
+			stopAudio()
 		}
 	}
 
@@ -593,6 +625,9 @@
 		// 挂断时把重入锁一起清掉：startAudio 可能还卡在 await 权限/延时里，
 		// 不清的话下一次拨号会被「正在启动」的判断挡住
 		audioStarting = false
+		// 取消标记 +1：正在 await 中的 startAudio 恢复后比对代数不一致就终止，
+		// 不会再把已经被这里收掉的采集/播放器重新拉起来。
+		audioEpoch = audioEpoch + 1
 		firstFrameLogged = false
 		stopAudioWatch()
 		stopDrain()

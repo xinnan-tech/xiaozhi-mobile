@@ -162,7 +162,9 @@ let pendingHead : number = 0
 let pendingBytes : number = 0
 // 队列上限（字节）：按当前轨道的采样率算约 1.5 秒。超限时丢**尚未开始写的最旧整块**
 // （position()==0，一整帧 60ms）；队首已经被部分写过（position()>0）时不丢——
-// 丢它等于只丢后半截，会在截断处出咔哒声，所以宁可短暂超上限也等它写完。
+// 丢它等于只丢后半截，会在截断处出咔哒声，所以宁可短暂超上限也等它写完，
+// 但会**跳过它继续丢后面未开始写的整块**，保证缓冲持续满 / 下行快于播放时
+// 队列不会无界增长（见 pcmWrite 与 pendingDropUnstarted）。
 let pendingCap : number = 0
 // 诊断计数，三个数一起看就能确认「到底有没有丢音频」：
 // dropped=超限被整块丢弃的字节；partial=发生部分写的次数；retries=补写次数。
@@ -184,6 +186,43 @@ function pendingReset() {
 function pendingPeek() : ByteBuffer | null {
 	if (pendingHead >= pendingChunks.length) return null
 	return pendingChunks[pendingHead]
+}
+
+// 取指定下标的块（不出队），越界返回 null。
+function pendingAt(index : number) : ByteBuffer | null {
+	if (index < 0 || index >= pendingChunks.length) return null
+	return pendingChunks[index]
+}
+
+// 超上限丢块：丢掉「最旧的、尚未开始写的整块」（position()==0）。
+// 队首可能已被部分写过（position()>0）：丢它等于只丢后半截，截断处会出咔哒声，
+// 所以跳过它，继续往后找第一个还没开始写的整块丢——不能因为队首写了一半就整队停手，
+// 否则缓冲持续满、下行速率高于播放时 pendingBytes 会越过上限无界增长，延迟越积越大。
+// 最后一块（刚 push 进来的这帧）永远不丢，保证队列里至少留一块。
+// 用 splice 删中间块：数组下标整体左移，pendingHead 不变时仍指向正确的块；
+// 删的正好是队首（pendingHead 所在位置）时也不用动 pendingHead，它自然指向下一块。
+// 返回丢掉的字节数；找不到可丢的块返回 0。
+function pendingDropUnstarted() : number {
+	const lastIndex = pendingChunks.length - 1
+	let i = pendingHead
+	while (i < lastIndex) {
+		const chunk = pendingAt(i)
+		if (chunk == null) {
+			i = i + 1
+			continue
+		}
+		if (chunk.position() > 0) {
+			// 已开始写的块不丢（会出咔哒声），跳过去看下一块
+			i = i + 1
+			continue
+		}
+		const remain = chunk.remaining()
+		pendingChunks.splice(i, 1)
+		pendingBytes = pendingBytes - remain
+		trackDropped = trackDropped + remain
+		return remain
+	}
+	return 0
 }
 
 function pendingAdvance() {
@@ -668,16 +707,11 @@ export const pcmWrite : PcmWrite = function (pcm : ArrayBuffer) {
 		pendingBytes = pendingBytes + len
 		// 超上限：丢最旧的**整块**（一整帧 60ms），不丢半块——半帧拼接会出咔哒声。
 		// 只丢还没开始写的块（position()==0）；队首已经被部分写过（position()>0）时
-		// 直接停手：丢它等于只丢后半截，截断处会出咔哒声，宁可短暂超上限也等它写完。
-		// 保留至少一块，避免把刚进来的这帧也丢了。
+		// 跳过它、继续丢后面未开始写的整块（不能整队停手，否则 pendingBytes 无界增长）。
+		// 刚进来的这帧（最后一块）永远不丢。
 		while (pendingBytes > pendingCap && pendingCount() > 1) {
-			const old = pendingPeek()
-			if (old == null) break
-			if (old.position() > 0) break
-			const remain = old.remaining()
-			pendingBytes = pendingBytes - remain
-			trackDropped = trackDropped + remain
-			pendingAdvance()
+			const dropped = pendingDropUnstarted()
+			if (dropped <= 0) break
 		}
 		drainPending(t)
 	} catch (e) {
