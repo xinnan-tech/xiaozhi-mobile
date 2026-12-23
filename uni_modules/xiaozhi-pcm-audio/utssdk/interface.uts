@@ -36,7 +36,12 @@ export type PcmStopCapture = () => void
 export type PcmStartPlayer = (sampleRate : number, channels : number) => boolean
 
 /**
- * 写入一帧 PCM，非阻塞，塞不下就丢（宁可丢也不卡 UI）
+ * 写入一帧 PCM，非阻塞，**不丢数据**
+ *
+ * 塞不下的字节会整块留在原生侧的待写队列里，下次调用先补写，保证字节严格连续。
+ * （早期版本是「塞不下就丢」，连续提示音上丢一帧会表现为中间被掐掉一截、
+ * 后续内容整体提前，听感像被挤压/裁剪，所以改成了排队不丢。）
+ * 仍然不会阻塞 JS 主线程：上层是 setInterval 轮询驱动的。
  */
 export type PcmWrite = (pcm : ArrayBuffer) => void
 

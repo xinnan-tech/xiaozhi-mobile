@@ -122,6 +122,10 @@
 	let timer = 0
 	// 静音监测定时器：麦克风一直没声音时给用户提示、并自动换一次采集源
 	let micTimer = 0
+	// 累计真正推给 WS 的帧数：区分「采集没出帧」和「帧出了但没发出去」
+	let sentFrames = 0
+	// 被兜底开关挡下的帧数（GATE_UPLINK_ON_TTS=true 时才有值）
+	let gatedFrames = 0
 	// 波形/说话态由「最近一帧下行 PCM 的到达时间」驱动，不再依赖服务端 tts start/stop。
 	// 只要还在收音频帧就保持说话态；停帧超过阈值才放出来。彻底规避长语音被固定超时误切。
 	const playingAudio = ref(false)
@@ -293,11 +297,17 @@
 			setSubtitle('还没设置 OTA 地址，请回角色设置里填写后再拨号', false)
 			return
 		}
-		// 必须串行：先建轨 + 预热，再拨号。
-		// WS 一连上服务端就推首句 TTS，并行时 player 还是 null，
-		// 开头那段 PCM 会被直接丢掉。宁可接通慢一点，也不能丢首句。
+		// 必须串行：先起采集，再建轨 + 预热，最后拨号。
+		// 顺序不能反：pcmStartCapture（VOICE_COMMUNICATION + AEC）会触发 HAL 路由重建，
+		// AudioTrack 输出停摆 150–250ms。把它放在最前面，让这段停顿落在 OTA/WS 握手期；
+		// 放到建轨之后就会和首句下行音频撞车，那段时间环形缓冲不排空，直接丢帧。
+		// （实测：顺序错了时首句在 1000Hz 音处被掐掉约 187ms，后续整体提前。）
 		status.value = 'connecting'
 		setSubtitle('正在接通…', false)
+		// 采集失败不阻断拨号：startAudio 里发现 capture 为 null 会现场补起一次
+		if (!startCapture()) {
+			console.log('[audio] 采集预启动失败，稍后由 startAudio 兜底重试')
+		}
 		playerWarmPromise = initPlayer()
 		const warmOk = await playerWarmPromise
 		if (hungUp || !warmOk) return
@@ -398,14 +408,90 @@
 	}
 
 	// 音频链路：上行 16k 裸 PCM 直发，下行按服务端回显采样率直接灌 AudioTrack
+	// 采集启动必须**早于**建轨预热：pcmStartCapture 开的是 VOICE_COMMUNICATION 采集源
+	// 并挂 AEC，会触发 HAL 路由重建，AudioTrack 输出会停摆 150–250ms。
+	// 这段停顿必须落在 OTA/WS 握手期，不能和首句下行音频撞在一起——否则那段时间
+	// 环形缓冲不排空，非阻塞写塞不下就会丢帧（原生侧已改成排队不丢，但队列有上限，
+	// 撑爆仍然会丢整帧）。之前采集是在 startAudio() 里才起的，正好和首句撞车，
+	// 这就是「第一次播报被掐掉一截、60 秒后第二次正常」的根因。
+	function startCapture() : boolean {
+		if (capture != null) return true
+		silentSeconds = 0
+		silentStep = 0
+		sentFrames = 0
+		gatedFrames = 0
+		const newCapture = new PcmCapture((pcm : ArrayBuffer) => {
+			// 全双工：助手说话时也持续上行，打断（barge-in）交给服务端 VAD。
+			// 回声由原生层 AEC 消除（Android: VOICE_COMMUNICATION + AcousticEchoCanceler；
+			// iOS: AVAudioEngine 的 VoiceProcessingIO，即 setVoiceProcessingEnabled）。
+			// 这里默认不掐上行，否则「助手说话时插话」永远传不上去。
+			const target = client
+			if (target == null) return
+			if (GATE_UPLINK_ON_TTS && status.value === 'speaking') {
+				gatedFrames = gatedFrames + 1
+				return
+			}
+			// 服务端 PCM 分支不重采样：采集端已固定 16k/1920字节每帧，直接透传
+			target.sendAudio(pcm)
+			sentFrames = sentFrames + 1
+		})
+		capture = newCapture
+		const ok = newCapture.start()
+		if (!ok) {
+			// 别再拼「麦克风打不开：xxx」叠两层，原因本身已经写清楚了；
+			// 更细的原生失败原因在 [mic] 那行日志的诊断串里
+			setSubtitle(newCapture.lastError, false)
+			// 起失败就丢掉引用：留着会被重入判断当成「已有链路」，重试永远进不来
+			capture = null
+			return false
+		}
+		console.log('[audio] 采集 OK')
+
+		// 麦克风静音监测：一直读不到声音时做底层自愈（不弹任何提示）
+		// 诊断计数：每 5 秒打一次自检行，排查「连上但说话没反应」时看这行
+		let diagTick = 0
+		micTimer = setInterval(() => {
+			const current = capture
+			if (current == null) return
+			diagTick = diagTick + 1
+			// 每秒只取一次峰值：原生侧读取即清零，返回的是「最近这一秒」的峰值。
+			// 必须复用同一个值，不能 diagnostics 和判断各取一次（第二次一定读到 0）。
+			const secPeak = current.peak()
+			if (diagTick % 5 === 0) {
+				console.log('[mic] ' + current.diagnostics() + ' peak=' + secPeak + ' sent=' + sentFrames + ' gated=' + gatedFrames + ' st=' + status.value)
+				const p = player
+				if (p != null) console.log('[play] ' + p.diagnostics())
+			}
+			if (secPeak < 20) {
+				silentSeconds = silentSeconds + 1
+				// 静音只做底层自愈，不往字幕上弹任何提示。
+				// 用户明确不要「没听到声音」「声音小」这类打扰，界面只显示服务端真正说的话。
+				if (silentSeconds === 4 && silentStep === 0) {
+					// 全双工下默认已是通话源（带 AEC），这里重开一次做幂等自愈
+					silentStep = 1
+					current.switchToVoiceComm()
+				} else if (silentSeconds === 8 && silentStep === 1) {
+					// 第一次 open 得到的是哑录音器时，只有重开才恢复。
+					// 必须传 -1 沿用当前通话源（带 AEC）；传 1 会切到无 AEC 的 MIC，
+					// 全双工下外放回声会串回来变成自问自答。
+					silentStep = 2
+					current.reopen(-1)
+				}
+			} else {
+				silentSeconds = 0
+			}
+		}, 1000)
+		return true
+	}
+
 	async function startAudio() {
 		// 原生插件没打进基座时，pcmStartPlayer/pcmPeak 这类调用会直接抛异常。
 		// async 函数里抛异常不 catch 会静默死掉，现象就是「只有欢迎语、说话没反应、
 		// 连一条诊断日志都没有」。分步打点 + 兜底，下次看日志就知道卡在哪一步。
 		console.log('[audio] startAudio 进入')
-		// 播放器已在进页面时建轨并预热到稳态（initPlayer），这里只负责启动采集。
-		// 已经有一套采集在跑（或正在起）就不再重复起，否则两套采集会同时上行。
-		if (audioStarting || capture != null) {
+		// 播放器已在进页面时建轨并预热到稳态（initPlayer），采集也已提前起好。
+		// 正在起就别重复进，否则两套链路会同时上行。
+		if (audioStarting) {
 			console.log('[audio] 已有音频链路，跳过重复启动')
 			return
 		}
@@ -452,74 +538,15 @@
 			// 波形看门狗和采集同生命周期：说话态从现在起由下行帧驱动
 			startAudioWatch()
 
-			silentSeconds = 0
-			silentStep = 0
-			// 累计真正推给 WS 的帧数：区分「采集没出帧」和「帧出了但没发出去」
-			let sentFrames = 0
-			// 被兜底开关挡下的帧数（GATE_UPLINK_ON_TTS=true 时才有值）
-			let gatedFrames = 0
-			const newCapture = new PcmCapture((pcm : ArrayBuffer) => {
-				// 全双工：助手说话时也持续上行，打断（barge-in）交给服务端 VAD。
-				// 回声由原生层 AEC 消除（Android: VOICE_COMMUNICATION + AcousticEchoCanceler；
-				// iOS: AVAudioEngine 的 VoiceProcessingIO，即 setVoiceProcessingEnabled）。
-				// 这里默认不掐上行，否则「助手说话时插话」永远传不上去。
-				const target = client
-				if (target == null) return
-				if (GATE_UPLINK_ON_TTS && status.value === 'speaking') {
-					gatedFrames = gatedFrames + 1
+			// 采集正常已在 onMounted 里起好（早于建轨，让路由重建落在握手期）。
+			// 这里只做兜底：预启动失败过、或被外部停掉时现场补起。
+			if (capture == null) {
+				console.log('[audio] 采集缺失，现场补起')
+				if (!startCapture()) {
+					audioStarting = false
 					return
 				}
-				// 服务端 PCM 分支不重采样：采集端已固定 16k/1920字节每帧，直接透传
-				target.sendAudio(pcm)
-				sentFrames = sentFrames + 1
-			})
-			capture = newCapture
-			const ok = newCapture.start()
-			if (!ok) {
-				// 别再拼「麦克风打不开：xxx」叠两层，原因本身已经写清楚了；
-				// 更细的原生失败原因在 [mic] 那行日志的诊断串里
-				setSubtitle(newCapture.lastError, false)
-				// 起失败就丢掉引用：留着会被 startAudio 的重入判断当成「已有链路」，重试永远进不来
-				capture = null
-				audioStarting = false
-				return
 			}
-			console.log('[audio] 采集 OK')
-
-			// 麦克风静音监测：一直读不到声音时做底层自愈（不弹任何提示）
-			// 诊断计数：每 5 秒打一次自检行，排查「连上但说话没反应」时看这行
-			let diagTick = 0
-			micTimer = setInterval(() => {
-				const current = capture
-				if (current == null) return
-				diagTick = diagTick + 1
-				// 每秒只取一次峰值：原生侧读取即清零，返回的是「最近这一秒」的峰值。
-				// 必须复用同一个值，不能 diagnostics 和判断各取一次（第二次一定读到 0）。
-				const secPeak = current.peak()
-				if (diagTick % 5 === 0) {
-					console.log('[mic] ' + current.diagnostics() + ' peak=' + secPeak + ' sent=' + sentFrames + ' gated=' + gatedFrames + ' st=' + status.value)
-					const p = player
-					if (p != null) console.log('[play] ' + p.diagnostics())
-				}
-				if (secPeak < 20) {
-					silentSeconds = silentSeconds + 1
-					// 静音只做底层自愈，不往字幕上弹任何提示。
-					// 用户明确不要「没听到声音」「声音小」这类打扰，界面只显示服务端真正说的话。
-					if (silentSeconds === 4 && silentStep === 0) {
-						// 全双工下默认已是通话源（带 AEC），这里重开一次做幂等自愈
-						silentStep = 1
-						current.switchToVoiceComm()
-					} else if (silentSeconds === 8 && silentStep === 1) {
-						// 第一次 open 得到的是哑录音器时，只有重开才恢复。
-						// 必须传 -1 沿用当前通话源（带 AEC）；传 1 会切到无 AEC 的 MIC，
-						// 全双工下外放回声会串回来变成自问自答。
-						silentStep = 2
-						current.reopen(-1)
-					}
-				} else {
-					silentSeconds = 0
-				}
-			}, 1000)
 		// 起完了释放锁：此时 capture/player 都不是 null，后续重复调用由上面的判断挡住
 		audioStarting = false
 		} catch (e) {

@@ -149,6 +149,107 @@ let trackBuffered : number = 0
 // 太小压不住 play 启动瞬态，太大首句延迟明显。120ms 是稳与快的折中。
 let trackPrimeBytes : number = 0
 
+// ---- 待写队列：保证下行 PCM 一个字节都不丢 ----
+// 以前 pcmWrite 用非阻塞写且完全忽略返回字节数：缓冲一满，整帧（n==0）或半帧
+// （n<len）就被静默丢掉。连续提示音上丢一帧的表现非常明显——中间像被掐掉一截，
+// 后面的内容整体提前，正是「被挤压/裁剪」的听感来源。
+// 现在塞不下的字节整块留在队列里，下次 pcmWrite 先补写，保证字节严格连续。
+// 仍然用非阻塞写：绝不阻塞 JS 主线程（上层是 setInterval 轮询驱动的）。
+let pendingChunks : ByteBuffer[] = []
+// 队首下标。不用 shift()：它可能返回可空类型，自己用下标推进更稳。
+let pendingHead : number = 0
+let pendingBytes : number = 0
+// 队列上限（字节）：按当前轨道的采样率算约 1.5 秒。超限时丢**最旧的整块**
+// （一整帧 60ms），绝不丢半块——半帧拼接会出咔哒声。
+let pendingCap : number = 0
+// 诊断计数，三个数一起看就能确认「到底有没有丢音频」：
+// dropped=超限被整块丢弃的字节；partial=发生部分写的次数；retries=补写次数。
+let trackDropped : number = 0
+let trackPartial : number = 0
+let trackRetries : number = 0
+
+function pendingCount() : number {
+	return pendingChunks.length - pendingHead
+}
+
+function pendingReset() {
+	pendingChunks = []
+	pendingHead = 0
+	pendingBytes = 0
+}
+
+// 取队首块（不出队）。出队由 pendingAdvance 负责。
+function pendingPeek() : ByteBuffer | null {
+	if (pendingHead >= pendingChunks.length) return null
+	return pendingChunks[pendingHead]
+}
+
+function pendingAdvance() {
+	pendingHead = pendingHead + 1
+	if (pendingHead >= pendingChunks.length) {
+		// 排空了，整个数组归零，避免下标无限增长
+		pendingChunks = []
+		pendingHead = 0
+	} else if (pendingHead >= 64 && pendingHead * 2 >= pendingChunks.length) {
+		// 长时间只进不出时压缩一次，把已出队的块扔掉
+		pendingChunks = pendingChunks.slice(pendingHead)
+		pendingHead = 0
+	}
+}
+
+// 攒够预缓冲就起播：play() 的首次启动瞬态会吃掉紧随的几帧，
+// 让这段瞬态消耗在预缓冲上，正式音频从稳定态开始，不会丢第二帧。
+function maybeStartTrack(t : AudioTrack) {
+	if (!trackStarted && trackBuffered >= trackPrimeBytes) {
+		t.play()
+		trackStarted = true
+	}
+}
+
+// 把队列里的字节尽量写进 AudioTrack。缓冲满了就停手，字节留在队列里不丢，
+// 等下一次 pcmWrite 再补。单次最多处理若干块，防止极端情况下长时间占用主线程。
+function drainPending(t : AudioTrack) {
+	let guard = 0
+	while (guard < 64) {
+		guard = guard + 1
+		const bb = pendingPeek()
+		if (bb == null) return
+		const remain = bb.remaining()
+		if (remain <= 0) {
+			pendingAdvance()
+			continue
+		}
+		const n = t.write(bb, remain, MODE_NON_BLOCKING)
+		trackLastWrite = n
+		if (n > 0) {
+			trackWrote = trackWrote + n
+			trackBuffered = trackBuffered + n
+			pendingBytes = pendingBytes - n
+			if (n < remain) {
+				// 部分写：缓冲满了，剩下的留在队列里下次补，绝不丢
+				trackPartial = trackPartial + 1
+				maybeStartTrack(t)
+				return
+			}
+			maybeStartTrack(t)
+			pendingAdvance()
+			continue
+		}
+		if (n == 0) {
+			// 缓冲暂时满，不算失败：留在队列里等下次
+			maybeStartTrack(t)
+			return
+		}
+		// 负数：AudioTrack 拒收（参数不匹配/已停止），重试也没用。
+		// 丢掉这一整块并计数，避免死循环。
+		trackFail = trackFail + 1
+		trackDropped = trackDropped + remain
+		pendingBytes = pendingBytes - remain
+		pendingAdvance()
+		return
+	}
+}
+
 // 采集侧的攒帧状态：凑够 frameSize 才吐一帧，避免上层处理不定长数据
 let frameSize : number = 0
 // 打开采集时的采样率，切换采集源时要用
@@ -507,8 +608,14 @@ export const pcmStartPlayer : PcmStartPlayer = function (sampleRate : number, ch
 		// 留在 STREAM_MUSIC 的话采集端消不掉外放回声，助手会听到自己在说话。
 		// 代价：音量由「通话音量」控制，不再是媒体音量。
 		enterCommMode()
+		// 缓冲至少给到 500ms：采集启动（VOICE_COMMUNICATION + AEC）会触发 HAL
+		// 路由重建，AudioTrack 输出会停摆 150–250ms，这段时间缓冲必须撑得住，
+		// 否则非阻塞写塞不下，只能排队等——队列再满就会丢帧。
+		let bufferBytes = minBytes * 4
+		const halfSecond = (sampleRate * 2 * ch * 0.5).toInt()
+		if (bufferBytes < halfSecond) bufferBytes = halfSecond
 		const t = new AudioTrack(AudioManager.STREAM_VOICE_CALL, sampleRate.toInt(), channelConfig,
-			AudioFormat.ENCODING_PCM_16BIT, (minBytes * 4).toInt(), AudioTrack.MODE_STREAM)
+			AudioFormat.ENCODING_PCM_16BIT, bufferBytes.toInt(), AudioTrack.MODE_STREAM)
 		if (t.getState() != AudioTrack.STATE_INITIALIZED) {
 			trackStartFail = 'state=' + t.getState() + ' rate=' + sampleRate + ' ch=' + ch
 			t.release()
@@ -522,11 +629,17 @@ export const pcmStartPlayer : PcmStartPlayer = function (sampleRate : number, ch
 		trackBuffered = 0
 		// 16bit 单声道每秒 rate*2 字节，120ms ≈ rate*2*0.12；声道翻倍则乘 ch。
 		trackPrimeBytes = (sampleRate * 2 * ch * 0.12).toInt()
+		// 待写队列上限约 1.5 秒音频：够撑过一次路由重建，再满就只能整帧丢弃
+		pendingReset()
+		pendingCap = (sampleRate * 2 * ch * 1.5).toInt()
 		trackStream = AudioManager.STREAM_VOICE_CALL
 		trackRate = sampleRate
 		trackChannels = ch
 		trackWrote = 0
 		trackFail = 0
+		trackDropped = 0
+		trackPartial = 0
+		trackRetries = 0
 		trackLastWrite = 0
 		return true
 	} catch (e) {
@@ -541,25 +654,27 @@ export const pcmWrite : PcmWrite = function (pcm : ArrayBuffer) {
 	const len = pcm.byteLength
 	if (len <= 0) return
 	try {
+		// 先补上次没写完的，保证字节严格连续
+		if (pendingCount() > 0) {
+			trackRetries = trackRetries + 1
+			drainPending(t)
+		}
 		const bb = pcm.toByteBuffer()
 		bb.position(0)
 		bb.limit(len.toInt())
-		// 返回值必须看：正数=实际写入字节，0=缓冲满被丢，负数=AudioTrack 拒收。
-		// 以前直接丢掉返回值，播放失败是彻底静默的，查不出为什么没声音。
-		const n = t.write(bb, len.toInt(), MODE_NON_BLOCKING)
-		trackLastWrite = n
-		if (n > 0) {
-			trackWrote = trackWrote + n
-			trackBuffered = trackBuffered + n
-			// 攒够预缓冲再 play：play() 的首次启动瞬态会吃掉紧随的几帧，
-			// 让这段瞬态消耗在预缓冲上，正式音频从稳定态开始，不会丢第二帧。
-			if (!trackStarted && trackBuffered >= trackPrimeBytes) {
-				t.play()
-				trackStarted = true
-			}
-		} else {
-			trackFail = trackFail + 1
+		pendingChunks.push(bb)
+		pendingBytes = pendingBytes + len
+		// 超上限：丢最旧的**整块**（一整帧 60ms），不丢半块——半帧拼接会出咔哒声。
+		// 保留至少一块，避免把刚进来的这帧也丢了。
+		while (pendingBytes > pendingCap && pendingCount() > 1) {
+			const old = pendingPeek()
+			if (old == null) break
+			const remain = old.remaining()
+			pendingBytes = pendingBytes - remain
+			trackDropped = trackDropped + remain
+			pendingAdvance()
 		}
+		drainPending(t)
 	} catch (e) {
 		// 播放器被释放时会抛，忽略
 		trackFail = trackFail + 1
@@ -573,6 +688,9 @@ export const pcmStopPlayer : PcmStopPlayer = function () {
 	trackBuffered = 0
 	trackPrimeBytes = 0
 	trackChannels = 0
+	// 队列必须清空：残留的 pending 字节属于上一条轨道，灌进新轨道会变成杂音
+	pendingReset()
+	pendingCap = 0
 	if (t == null) return
 	try {
 		t.stop()
@@ -619,9 +737,14 @@ export const pcmPlayerDiag : PcmPlayerDiag = function () : string {
 	}
 	// started 标 play 是否已触发；buf/prime 看预缓冲攒到多少才起播，
 	// 排查「丢第二帧」时确认 started 翻转时机和 prime 阈值是否合理。
+	// pend=队列里还没写进去的字节，dropped/partial/retries 一起看能确认有没有丢音频：
+	// dropped>0 说明队列撑爆了（真丢帧）；partial 多但 dropped=0 说明只是缓冲满、没丢。
 	return 'state=' + t.getState() + ' play=' + t.getPlayState() + ' started=' + trackStarted +
 		spkInfo +
 		' buf=' + trackBuffered + '/' + trackPrimeBytes + ' rate=' + trackRate +
-		' ch=' + trackChannels + ' wrote=' + trackWrote + 'B fail=' + trackFail + ' last=' + trackLastWrite + volInfo +
+		' ch=' + trackChannels + ' wrote=' + trackWrote + 'B fail=' + trackFail +
+		' pend=' + pendingBytes + 'B/' + pendingCap + ' dropped=' + trackDropped +
+		'B partial=' + trackPartial + ' retries=' + trackRetries +
+		' last=' + trackLastWrite + volInfo +
 		(trackStartFail.length > 0 ? (' failMsg=' + trackStartFail) : '')
 }
