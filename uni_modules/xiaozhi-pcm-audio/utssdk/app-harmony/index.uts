@@ -465,7 +465,7 @@ export const pcmWrite : PcmWrite = function (pcm : ArrayBuffer) : void {
   const data = pcm.slice(0)
   playChunks.push(data)
   playBytes = playBytes + data.byteLength
-  // 队列上限约 1 秒（立体声约 2 秒），超了丢最旧
+  // 队列上限约 1 秒，超了丢最旧
   const maxBytes = playRate * 2 * (playChannels === 2 ? 2 : 1)
   while (playBytes > maxBytes && playChunks.length > 0) {
     const dropped = playChunks[0]
