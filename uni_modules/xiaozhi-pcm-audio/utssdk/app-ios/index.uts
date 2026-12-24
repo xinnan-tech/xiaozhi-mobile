@@ -10,7 +10,7 @@
  * 上层 services/pcm-audio.uts 看不到平台差异，同一套代码在 Android/iOS 都能跑。
  */
 
-import { PcmStartCapture, PcmRead, PcmStopCapture, PcmStartPlayer, PcmWrite, PcmStopPlayer, PcmDiagnostics, PcmRequestPermission, PcmHasPermission, PcmPeak, PcmSwitchToVoiceComm, PcmReopen, PcmPlayerDiag } from '../interface.uts'
+import { PcmStartCapture, PcmRead, PcmStopCapture, PcmStartPlayer, PcmWrite, PcmStopPlayer, PcmDiagnostics, PcmRequestPermission, PcmHasPermission, PcmPeak, PcmSwitchToVoiceComm, PcmReopen, PcmPlayerDiag, PcmFlushPending } from '../interface.uts'
 
 // Swift 混编类：直接使用，无需 import 模块名（同目录 .swift 自动参与编译）
 // 注意 UTS 的 number 传给 Swift 的 Int 形参会做映射，无需手动 .toInt()
@@ -43,6 +43,12 @@ export const pcmWrite : PcmWrite = function (pcm : ArrayBuffer) : void {
 
 export const pcmStopPlayer : PcmStopPlayer = function () : void {
 	PcmAudioNative.stopPlayer()
+}
+
+// iOS 侧没有待写队列（Swift 自己处理，塞不下就丢），没有可补写的字节，恒返回 0。
+// 只为和 Android 保持同一套导出，避免上层按平台分支。
+export const pcmFlushPending : PcmFlushPending = function () : number {
+	return 0
 }
 
 export const pcmRequestPermission : PcmRequestPermission = function () : void {

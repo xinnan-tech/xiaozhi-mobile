@@ -201,7 +201,10 @@ export class PcmPlayer {
 		// #endif
 	}
 
-	// 服务端下行的裸 PCM 直接往 AudioTrack 里塞，非阻塞写，塞不下就丢（宁可丢也不要卡 UI）
+	// 服务端下行的裸 PCM 直接往播放轨里塞，非阻塞写，绝不卡 UI。
+	// 塞不下的字节各端行为不同（详见 uni_modules/xiaozhi-pcm-audio 的 PcmWrite 说明）：
+	// Android / 鸿蒙先留在原生待写队列里排队补写（队列有上限，超限才丢最旧整块），
+	// iOS 没有队列，塞不下就丢。
 	write(pcm : ArrayBuffer) {
 		// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
 		if (!this.started) return

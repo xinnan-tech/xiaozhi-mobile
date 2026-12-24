@@ -24,7 +24,8 @@ import { BusinessError } from '@kit.BasicServicesKit'
 import {
   PcmStartCapture, PcmRead, PcmStopCapture, PcmStartPlayer, PcmWrite,
   PcmStopPlayer, PcmDiagnostics, PcmPeak, PcmPlayerDiag,
-  PcmSwitchToVoiceComm, PcmReopen, PcmHasPermission, PcmRequestPermission
+  PcmSwitchToVoiceComm, PcmReopen, PcmHasPermission, PcmRequestPermission,
+  PcmFlushPending
 } from '../interface.uts'
 
 const TAG: string = 'pcm-harmony'
@@ -464,7 +465,7 @@ export const pcmWrite : PcmWrite = function (pcm : ArrayBuffer) : void {
   const data = pcm.slice(0)
   playChunks.push(data)
   playBytes = playBytes + data.byteLength
-  // 队列上限约 2 秒，超了丢最旧
+  // 队列上限约 1 秒，超了丢最旧
   const maxBytes = playRate * 2 * (playChannels === 2 ? 2 : 1)
   while (playBytes > maxBytes && playChunks.length > 0) {
     const dropped = playChunks[0]
@@ -495,6 +496,12 @@ export const pcmStopPlayer : PcmStopPlayer = function () : void {
   } catch (e) {
     try { r.release() } catch (e2) {}
   }
+}
+
+// 鸿蒙的播放队列由 AudioRenderer 的 writeData 回调自己取走，不需要上层催写，
+// 这里只回显队列里还剩多少字节（和 Android 的 pcmFlushPending 语义对齐）。
+export const pcmFlushPending : PcmFlushPending = function () : number {
+  return playBytes
 }
 
 export const pcmPlayerDiag : PcmPlayerDiag = function () : string {

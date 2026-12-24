@@ -20,7 +20,7 @@ env:
 jobs:
   build-android:
     name: 云打包 Android
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 45
     env:
       DCLOUD_USERNAME: ${{ secrets.DCLOUD_USERNAME }}
@@ -70,8 +70,9 @@ jobs:
 
       - name: 安装 HBuilderX
         run: |
+          # macos-15-intel 是 Intel 架构，对应无后缀的 dmg；arm64 版才是 .arm64.dmg
           curl -fL --retry 3 -o "$RUNNER_TEMP/hbx.dmg" \
-            "https://download1.dcloud.net.cn/download/HBuilderX.${HBUILDERX_VERSION}.arm64.dmg"
+            "https://download1.dcloud.net.cn/download/HBuilderX.${HBUILDERX_VERSION}.dmg"
           hdiutil attach "$RUNNER_TEMP/hbx.dmg" -nobrowse -readonly -mountpoint "$RUNNER_TEMP/hbx-mount"
           cp -R "$RUNNER_TEMP/hbx-mount"/*.app /Applications/
           hdiutil detach "$RUNNER_TEMP/hbx-mount"
