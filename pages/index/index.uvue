@@ -170,17 +170,56 @@
 	const CALL_TARGET_KEY = 'xiaozhi_call_target'
 	const DEFAULT_AVATARS : string[] = ['/static/amy-v4.jpg', '/static/leo-v2.jpg', '/static/mia-v3.jpg', '/static/bobo-v7.jpg']
 	// 新角色不再预填 OTA 地址：默认留空，由用户到设置页填写。
-	// 拨号时遇到空地址会拦截并引导去设置，不会再偷偷连测试服务器。
+	// 随机 MAC：6 字节全随机
+	const HEX_CHARS : string[] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
+
+	function toHexByte(value : number) : string {
+		const high = Math.floor(value / 16)
+		const low = value % 16
+		return HEX_CHARS[high] + HEX_CHARS[low]
+	}
+
+	function randomByte() : string {
+		return toHexByte(Math.floor(Math.random() * 256))
+	}
+
+	function existingMacs() : string[] {
+		const macs : string[] = []
+		for (let i = 0; i < teachers.value.length; i++) {
+			macs.push(teachers.value[i].mac)
+		}
+		return macs
+	}
+
+	// exclude 传入已占用的 MAC 列表，避免同批角色之间撞车
+	function generateMac(exclude : string[]) : string {
+		let mac = ''
+		let attempts = 0
+		do {
+			// 次低位 1 = 本地管理，最低位 0 = 单播，首字节取值 02/06/0A/.../FE
+			const first = 0x02 | (Math.floor(Math.random() * 256) & 0xFC)
+			mac = toHexByte(first) + ':' + randomByte() + ':' + randomByte() + ':' + randomByte() + ':' + randomByte() + ':' + randomByte()
+			attempts++
+		} while (attempts < 20 && exclude.some((item) => item === mac))
+		return mac
+	}
 
 	// 示例角色只在这里定义一份，「恢复示例数据」时复用。
-	// 地址留空，四个角色靠各自的 MAC 区分成不同设备。
+	// 地址留空，四个角色靠各自随机生成的 MAC 区分成不同设备；
 	function buildDefaultTeachers() : Teacher[] {
-		return [
-			{ name: 'Amy', image: '/static/amy-v4.jpg', mac: '7C:DF:A1:8E:20:11', address: '' },
-			{ name: 'Leo', image: '/static/leo-v2.jpg', mac: '30:AE:A4:1B:5C:92', address: '' },
-			{ name: 'Mia', image: '/static/mia-v3.jpg', mac: '48:3F:DA:6D:07:E5', address: '' },
-			{ name: 'Bobo', image: '/static/bobo-v7.jpg', mac: 'B4:E6:2D:90:4A:3F', address: '' }
+		const defaults : Teacher[] = [
+			{ name: 'Amy', image: '/static/amy-v4.jpg', mac: '', address: '' },
+			{ name: 'Leo', image: '/static/leo-v2.jpg', mac: '', address: '' },
+			{ name: 'Mia', image: '/static/mia-v3.jpg', mac: '', address: '' },
+			{ name: 'Bobo', image: '/static/bobo-v7.jpg', mac: '', address: '' }
 		]
+		const usedMacs : string[] = []
+		for (let i = 0; i < defaults.length; i++) {
+			const mac = generateMac(usedMacs)
+			usedMacs.push(mac)
+			defaults[i] = { name: defaults[i].name, image: defaults[i].image, mac: mac, address: defaults[i].address }
+		}
+		return defaults
 	}
 
 	const teachers = ref<Teacher[]>(buildDefaultTeachers())
@@ -270,28 +309,6 @@
 		}, 16)
 	}
 
-	// 随机 MAC：OUI 取自乐鑫（ESP32）真实厂商前缀，与默认数据风格一致
-	const MAC_OUIS : string[] = ['7C:DF:A1', '30:AE:A4', '48:3F:DA', 'B4:E6:2D', '24:0A:C4', '84:CC:A8', 'A0:20:A6', '08:3A:F2']
-	const HEX_CHARS : string[] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
-
-	function randomByte() : string {
-		const value = Math.floor(Math.random() * 256)
-		const high = Math.floor(value / 16)
-		const low = value % 16
-		return HEX_CHARS[high] + HEX_CHARS[low]
-	}
-
-	function generateMac() : string {
-		let mac = ''
-		let attempts = 0
-		do {
-			const oui = MAC_OUIS[Math.floor(Math.random() * MAC_OUIS.length)]
-			mac = oui + ':' + randomByte() + ':' + randomByte() + ':' + randomByte()
-			attempts++
-		} while (attempts < 20 && teachers.value.some((teacher) => teacher.mac === mac))
-		return mac
-	}
-
 	function onSwiperChange(event : { detail : { current : number } }) {
 		currentIndex.value = event.detail.current
 		if (event.detail.current < teachers.value.length) lastTeacherIndex.value = event.detail.current
@@ -318,6 +335,10 @@
 	function loadFromStorage() {
 		const rawTeachers = uni.getStorageSync(STORAGE_TEACHERS) as string
 		const hadStoredTeachers = rawTeachers != null && rawTeachers.length > 0
+		if (!hadStoredTeachers) {
+			// 首次安装：把刚随机生成的默认 MAC 落盘，保证同一安装内重启后不变
+			persist()
+		}
 		if (hadStoredTeachers) {
 			try {
 				// 注意：即使解析出来是空数组也要采用，否则「全部删除后重启」会退回默认数据
@@ -376,7 +397,7 @@
 		roleName.value = ''
 		// 新建角色地址留空，由用户自己填写 OTA 地址
 		roleAddress.value = ''
-		roleMac.value = generateMac()
+		roleMac.value = generateMac(existingMacs())
 		nameError.value = ''
 		addressError.value = ''
 		selectedAvatarIndex.value = 0
@@ -645,7 +666,7 @@
 		if (hasError) return
 		// MAC 已改为自动生成，不再让用户填；万一为空或非法就当场补一个
 		if (!/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(mac)) {
-			mac = generateMac()
+			mac = generateMac(existingMacs())
 		}
 		// 地址校验：必须真的从 OTA 接口拿到 websocket 地址才算通过。
 		// 三种情况不用发请求：地址没改过、这个地址配这个设备已经验过了、本次会话里刚验过。
