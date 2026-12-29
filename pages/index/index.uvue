@@ -751,6 +751,11 @@
 		}
 	})
 
+	// 兜底清除通话页可能残留在首页窗口上的 FLAG_KEEP_SCREEN_ON
+	onPageShow(() => {
+		uni.setKeepScreenOn({ keepScreenOn: false })
+	})
+
 	// A/B 测试：iOS 滑动卡顿优化验证。把四个默认角色图临时指向 test 下的压缩图，
 	// static 原图和 storage 里已存的路径都不动。测试结束后删掉这个映射即可还原。
 	// 成对存放：[旧路径, 新路径, 旧路径, 新路径, ...]，避免对象字面量的 UTS 兼容问题。
