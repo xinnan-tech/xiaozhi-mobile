@@ -713,6 +713,7 @@
 		hangupAskVisible.value = false
 		stopTimer()
 		stopAudio()
+		setKeepScreenOn(false)
 		const target = client
 		client = null
 		if (target != null) target.disconnect()
@@ -726,6 +727,23 @@
 	function onHangupCancel() {
 		hangupAskVisible.value = false
 	}
+
+	// 设置屏幕常亮
+	function setKeepScreenOn(enabled : boolean) {
+		uni.setKeepScreenOn({ keepScreenOn: enabled })
+	}
+
+	onReady(() => {
+		setKeepScreenOn(true)
+	})
+
+	onPageShow(() => {
+		setKeepScreenOn(true)
+	})
+
+	onPageHide(() => {
+		setKeepScreenOn(false)
+	})
 
 	onUnload(() => {
 		// 页面销毁一定要断连并停掉音频，否则麦克风会一直被占着
